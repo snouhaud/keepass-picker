@@ -87,6 +87,18 @@ Item {
   // still locked, and re-prompting on that would be an unclosable loop.
   property bool unlockOffered: false
 
+  // Where you were, so that typing the username and coming back for the
+  // password or the code does not mean finding the entry again. It holds what
+  // the picker already showed -- a query, a path, names -- and it goes when the
+  // vault locks, when you leave with Esc, or after rememberFor seconds.
+  property var context: null
+  // The context being restored, until the search it needs has answered.
+  property var restoring: null
+  property double rememberFor: 120
+  // A restored query is drawn selected and the first thing you type replaces
+  // it: remembering must not cost anyone starting a new search.
+  property bool querySelected: false
+
   property int totalMatches: 0
   property int shownMatches: 0
 
@@ -215,7 +227,12 @@ Item {
     targetProc.running = false
     targetProc.running = true
     root.opened = true
-    root.filterText = ""
+    var kept = root.context
+    var age = kept ? Date.now() - kept.at : -1
+    root.restoring = kept && age >= 0 && age < root.rememberFor * 1000 ? kept : null
+    root.context = null
+    root.filterText = root.restoring ? root.restoring.filter : ""
+    root.querySelected = root.filterText !== ""
     root.selectedIndex = 0
     root.view = "results"
     root.actionRow = null
@@ -228,9 +245,61 @@ Item {
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
 
-  function close() { root.opened = false }
+  // Called by the shell, for the key that opened the picker among others.
+  function close() {
+    root.remember()
+    root.opened = false
+  }
+
+  function remember() {
+    if (!root.opened || !root.ready || !root.subject) return
+    var action = root.currentAction
+    root.context = { at: Date.now(), filter: root.filterText,
+                     entryPath: String(root.subject.entryPath), view: root.view,
+                     action: action ? root.actionKey(action) : "",
+                     totp: root.totpState, attributes: root.attributeNames }
+  }
+
+  function forget() {
+    root.context = null
+    root.restoring = null
+    root.querySelected = false
+  }
+
+  // Runs once, on the reply to the restored query. An entry that is no longer
+  // in it leaves you in the results, on the first row.
+  function restore() {
+    var kept = root.restoring
+    root.restoring = null
+    if (!kept || kept.filter !== root.filterText) return
+    for (var i = 0; i < resultModel.count; i++) {
+      if (resultModel.get(i).entryPath !== kept.entryPath) continue
+      root.selectedIndex = i
+      resultList.positionViewAtIndex(i, ListView.Contain)
+      if (kept.view !== "actions") return
+      root.showActions()
+      // What was known of it, so the cursor can be put back at once rather
+      // than jump when the agent has answered.
+      root.totpState = kept.totp
+      root.attributeNames = kept.attributes
+      root.pointAt(kept.action)
+      return
+    }
+  }
+
+  function actionKey(action) { return action.field || action.id }
+
+  function pointAt(key) {
+    for (var i = 0; i < root.actions.length; i++)
+      if (root.actionKey(root.actions[i]) === key && root.actions[i].on) {
+        root.actionIndex = i
+        return
+      }
+    root.actionIndex = 0
+  }
 
   function dismiss() {
+    root.remember()
     root.opened = false
     resultModel.clear()
     root.filterText = ""
@@ -260,6 +329,11 @@ Item {
     if (reply.state) root.state = String(reply.state)
     else if (reply.error) { root.state = "unknown"; root.notice = String(reply.error) }
     root.unlockedFor = Number(reply.unlocked_for || 0)
+    if (reply.remember_for !== undefined) root.rememberFor = Number(reply.remember_for)
+    if (root.state !== "unlocked") {
+      if (root.restoring) root.filterText = ""
+      root.forget()
+    }
     // An unlocked vault with nothing typed should show your most-used, not a
     // blank list — that is what makes the common case need no typing at all.
     if (root.state === "unlocked") root.runSearch()
@@ -279,6 +353,7 @@ Item {
   }
 
   function setFilter(next) {
+    root.forget()
     root.view = "results"
     root.filterText = next
     root.selectedIndex = 0
@@ -298,6 +373,7 @@ Item {
 
     if (reply.state && reply.state !== "unlocked") {
       root.state = String(reply.state)
+      root.forget()
       root.view = "results"
       resultModel.clear()
       return
@@ -329,6 +405,7 @@ Item {
     root.shownMatches = resultModel.count
     root.selectedIndex = resultModel.count > 0 ? 0 : -1
     root.notice = ""
+    root.restore()
   }
 
   // Vault titles carry leading spaces and dashes -- "  - Backup codes", " router".
@@ -428,7 +505,10 @@ Item {
     // An answer about the entry before this one says nothing about this one.
     if (!reply.ok || !root.actionRow || reply.entry !== root.actionRow.entryPath) return
     root.totpState = reply.totp ? "yes" : "no"
+    // By name, not by position: the list may differ from a remembered one.
+    var key = root.currentAction ? root.actionKey(root.currentAction) : ""
     root.attributeNames = (reply.attributes || []).map(String)
+    root.pointAt(key)
     if (root.actions[root.actionIndex] && !root.actions[root.actionIndex].on) root.selectAction(1)
   }
 
@@ -569,6 +649,7 @@ Item {
   }
 
   function move(delta) {
+    root.querySelected = false
     if (root.view === "actions") root.selectAction(delta)
     else root.select(delta)
   }
@@ -784,7 +865,7 @@ Item {
           if (event.key === Qt.Key_Escape) {
             if (root.view === "actions") root.view = "results"
             else if (root.filterText) root.setFilter("")
-            else root.dismiss()
+            else { root.dismiss(); root.forget() }   // leaving on purpose
             event.accepted = true
           } else if (event.key === Qt.Key_Down) {
             root.move(1); event.accepted = true
@@ -831,13 +912,14 @@ Item {
           } else if (event.key === Qt.Key_L && (event.modifiers & Qt.ControlModifier)) {
             lockProc.running = true
             root.dismiss()
+            root.forget()
             event.accepted = true
           } else if (event.key === Qt.Key_Backspace) {
-            if (root.filterText) root.setFilter(root.filterText.slice(0, -1))
+            if (root.filterText) root.setFilter(root.querySelected ? "" : root.filterText.slice(0, -1))
             event.accepted = true
           } else if (event.text && event.text.length === 1
                      && event.text.charCodeAt(0) >= 32 && event.text.charCodeAt(0) !== 127) {
-            root.setFilter(root.filterText + event.text)
+            root.setFilter((root.querySelected ? "" : root.filterText) + event.text)
             event.accepted = true
           }
         }
@@ -886,7 +968,18 @@ Item {
               font.pixelSize: Style.font.heading
             }
 
+            Rectangle {
+              visible: root.querySelected
+              anchors.left: queryText.left
+              anchors.verticalCenter: queryText.verticalCenter
+              width: Math.min(queryText.contentWidth, queryText.width)
+              height: queryText.contentHeight
+              color: Commons.Color.accent
+              opacity: 0.3
+            }
+
             Text {
+              id: queryText
               textFormat: Text.PlainText
               anchors.left: searchGlyph.right
               anchors.leftMargin: root.glyphGap

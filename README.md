@@ -136,6 +136,12 @@ have. Its additional attributes (KeePassXC's _Advanced_ tab) come last, by name.
 Whether there is a TOTP code and what the attributes are called is all the
 picker is told; no code and no value is ever shown.
 
+Reopen the picker within two minutes (`remember_for`) and it is where you left
+it: same search, same entry, same action. That is for a login that asks for the
+username, the password and the code on separate pages. The restored search is
+selected, so typing starts a new one. `Esc` out of the picker, or a locked
+vault, forgets it.
+
 A copied field clears itself after 20 seconds (`clipboard_clear`), or as soon
 as the vault locks. Copying anything else in the meantime is left alone.
 
@@ -288,6 +294,7 @@ never a password.
 | `frecency` | `true` | Remember what you use, to order what you see |
 | `max_results` | `60` | Applied after ranking, never before |
 | `clipboard_clear` | `20` | Seconds a copied field stays on the clipboard. 1 to 120 |
+| `remember_for` | `120` | Seconds during which the picker reopens where you left it. 0 to 3600; `0` always starts afresh |
 | `paste_key` | `"shift+Insert"` | What is pressed to paste; terminals usually want `ctrl+shift+v` |
 | `fill_sequence` | `"{USERNAME}{TAB}{PASSWORD}"` | What `Ctrl+Enter` types. `{USERNAME}` `{PASSWORD}` `{TAB}` `{ENTER}` |
 | `fill_step_delay` | `0.12` | Seconds between steps of a fill. Clamped to 0–2 |

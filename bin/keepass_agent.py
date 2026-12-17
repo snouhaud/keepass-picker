@@ -69,6 +69,7 @@ DEFAULTS = {
     "fill_sequence": "{USERNAME}{TAB}{PASSWORD}",
     "fill_step_delay": 0.12,
     "clipboard_clear": 20,    # seconds a copied field stays on the clipboard
+    "remember_for": 120,      # seconds the picker reopens where you left it
     "pinentry": "",           # blank picks the best available; see ask_password
     "pinentry_icon_theme": "",   # blank prefers a monochrome set over the theme's
     "mask_character": "\u00b7",  # what stands in for each typed character
@@ -115,6 +116,7 @@ def validate_config(cfg):
     number("idle_timeout", 0.0, 86400.0 * 7)
     # Never 0 ("keep it"): a copied secret always has an end.
     number("clipboard_clear", 1.0, 120.0)
+    number("remember_for", 0.0, 3600.0)
     number("max_results", 1, 1000)
     cfg["max_results"] = int(cfg["max_results"])
     for key in ("database", "paste_key", "fill_sequence", "pinentry",
@@ -1166,6 +1168,7 @@ class Agent:
                 "state": self.state(),
                 "database": self.vault.database,
                 "idle_remaining": self.idle_remaining(),
+                "remember_for": self.cfg["remember_for"],
                 "unlocked_for": (time.time() - opened) if opened else None,
             }
 

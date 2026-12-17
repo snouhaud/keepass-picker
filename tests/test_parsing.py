@@ -734,6 +734,22 @@ class OverlayKeepsSecretsOut(unittest.TestCase):
                 self.assertIn("root.subject", body)
                 self.assertNotIn("selectedIndex", body)
 
+    def test_the_remembered_context_is_bounded_and_holds_no_secret(self):
+        keep = self.src[self.src.index("function remember()"):]
+        keep = keep[:keep.index("function forget()")]
+        self.assertEqual(re.findall(r"(\w+):", keep),
+                         ["at", "filter", "entryPath", "view", "action", "totp", "attributes"])
+        self.assertIn("age < root.rememberFor * 1000", self.src)
+        # Gone with the vault, on both replies that can say it is locked, and
+        # on both keys that mean "done".
+        for start, end in (("function applyStatus(", "function applyTarget("),
+                           ("function applyResults(", "resultModel.append"),
+                           ("event.key === Qt.Key_Escape", "Qt.Key_Down"),
+                           ("event.key === Qt.Key_L ", "Qt.Key_Backspace")):
+            body = self.src[self.src.index(start):]
+            with self.subTest(where=start):
+                self.assertIn("root.forget()", body[:body.index(end)])
+
     def test_a_late_totp_answer_about_another_entry_is_ignored(self):
         self.assertIn("reply.entry !== root.actionRow.entryPath", self.src)
 
