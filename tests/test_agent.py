@@ -19,7 +19,8 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from helpers import (BIN, HIJACKABLE, INJECTED_ENV, PROBE_ENTRIES,      # noqa: E402
-                     PROBE_PASSWORD, agent_pids, cleanup, ctl, desktop_log,
+                     PROBE_PASSWORD, agent_pids, cleanup, copied_path, ctl,
+                     desktop_log,
                      fake_pinentry, helper_env_path, hijack_log, hostile_env,
                      hostile_path, make_vault, make_vault_at, plugin_bin,
                      plugin_ctl, plugin_tree, read_env_file, recording_insert,
@@ -123,7 +124,7 @@ class NeverReturnsASecret(AgentTestCase):
 
     def test_no_reply_carries_the_password(self):
         self.unlocked()
-        for args in (("status",), ("search", "Plain"), ("insert", "/Plain"),
+        for args in (("status",), ("search", "Plain"), ("insert", "/Plain"), ("copy", "/Plain"),
                      ("search", "val"), ("lock",)):
             with self.subTest(command=args):
                 raw = json.dumps(ctl(self.root, *args, env=self.env))
@@ -140,7 +141,7 @@ class NeverReturnsASecret(AgentTestCase):
         self.unlocked()
         sock = os.path.join(self.env["XDG_RUNTIME_DIR"], "keepass-picker",
                             "agent.sock")
-        for cmd in ("show", "get", "field", "reveal", "read", "copy", "dump"):
+        for cmd in ("show", "get", "field", "reveal", "read", "dump"):
             with self.subTest(cmd=cmd):
                 reply = raw_request(sock, {"cmd": cmd, "entry": "/Plain",
                                            "field": "Password"})
@@ -528,6 +529,113 @@ class TheFocusGuard(AgentTestCase):
         # Called from a script rather than the overlay: still works.
         self.unlocked()
         self.assertTrue(self.ctl("insert", "/Plain")["ok"])
+
+
+class Copying(AgentTestCase):
+    """A copied field outlives the request, so what ends it is the subject."""
+
+    def setUp(self):
+        for suffix in ("", ".argv", ".pid"):
+            try:
+                os.unlink(copied_path(self.root) + suffix)
+            except FileNotFoundError:
+                pass
+        write_config(self.root)
+        self.unlocked()
+
+    def tearDown(self):
+        self.ctl("lock")
+        write_config(self.root)
+
+    def read(self, suffix=""):
+        with open(copied_path(self.root) + suffix) as fh:
+            return fh.read()
+
+    def owner_alive(self, pid):
+        try:
+            with open(f"/proc/{pid}/stat") as fh:
+                return fh.read().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+
+    def copy(self, *args):
+        reply = self.ctl("copy", *args)
+        self.assertTrue(reply.get("ok"), reply)
+        deadline = time.time() + 3
+        while not os.path.exists(copied_path(self.root) + ".pid") and time.time() < deadline:
+            time.sleep(0.02)
+        return reply, int(self.read(".pid"))
+
+    def assertEnds(self, pid, within):
+        deadline = time.time() + within
+        while self.owner_alive(pid) and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(self.owner_alive(pid), "the clipboard owner is still alive")
+
+    def test_the_value_goes_to_the_clipboard_and_nowhere_else(self):
+        reply, _ = self.copy("/Plain", "Password")
+        self.assertEqual(self.read(), SECRET)
+        self.assertNotIn(SECRET, json.dumps(reply))
+        self.assertNotIn(SECRET, self.read(".argv"))
+        self.assertIn("--sensitive", self.read(".argv"))
+        with open(desktop_log(self.root)) as fh:
+            self.assertNotIn(SECRET, fh.read())
+
+    def test_a_username_can_be_copied(self):
+        self.copy("/Plain", "UserName")
+        self.assertEqual(self.read(), "u")
+
+    def test_it_clears_when_its_time_is_up(self):
+        write_config(self.root, clipboard_clear=1)
+        reply, pid = self.copy("/Plain")
+        self.assertEqual(reply["clears_in"], 1)
+        self.assertEnds(pid, 4)
+
+    def test_it_clears_on_lock(self):
+        _, pid = self.copy("/Plain")
+        self.assertTrue(self.owner_alive(pid))
+        self.ctl("lock")
+        self.assertEnds(pid, 2)
+
+    def test_it_clears_even_when_the_agent_is_killed(self):
+        write_config(self.root, clipboard_clear=2)
+        _, pid = self.copy("/Plain")
+        for agent_pid in agent_pids(self.env["XDG_RUNTIME_DIR"]):
+            os.kill(agent_pid, signal.SIGKILL)
+        self.assertEnds(pid, 5)
+        os.unlink(os.path.join(self.env["XDG_RUNTIME_DIR"], "keepass-picker", "agent.sock"))
+
+    def test_a_second_copy_replaces_the_first(self):
+        _, first = self.copy("/Plain")
+        os.unlink(copied_path(self.root) + ".pid")
+        self.copy("/Space Name")
+        self.assertEnds(first, 2)
+        self.assertEqual(self.read(), PROBE_ENTRIES["Space Name"])
+
+    def test_other_fields_and_missing_entries_copy_nothing(self):
+        for args in (("/Plain", "Notes"), ("/Plain", "TOTP"), ("/No Such Entry",)):
+            self.assertFalse(self.ctl("copy", *args).get("ok"), args)
+        self.assertFalse(os.path.exists(copied_path(self.root)))
+
+    def test_it_refuses_while_locked(self):
+        self.ctl("lock")
+        self.assertFalse(self.ctl("copy", "/Plain").get("ok"))
+        self.assertFalse(self.ctl("has-totp", "/Plain").get("ok"))
+        self.assertFalse(os.path.exists(copied_path(self.root)))
+
+    def test_has_totp_answers_yes_or_no_and_never_the_code(self):
+        reply = self.ctl("has-totp", "/Plain")
+        self.assertEqual(reply, {"ok": True, "entry": "/Plain", "totp": False})
+
+
+class HasTotpWithACode(unittest.TestCase):
+    def test_the_code_is_dropped(self):
+        a = agent.Agent.__new__(agent.Agent)
+        a.cfg = dict(agent.DEFAULTS)
+        a.refresh_config = lambda: None
+        a.vault = type("V", (), {"unlocked": True, "totp": lambda self, e: "123456"})()
+        self.assertEqual(a.handle({"cmd": "has-totp", "entry": "/X"}),
+                         {"ok": True, "entry": "/X", "totp": True})
 
 
 class NotesAreNotReachable(AgentTestCase):

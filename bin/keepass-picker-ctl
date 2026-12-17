@@ -11,6 +11,8 @@
 #   keepass-picker-ctl search <term>
 #   keepass-picker-ctl insert <entry-path> [field] [expect-window]
 #   keepass-picker-ctl fill <entry-path> [expect-window]
+#   keepass-picker-ctl copy <entry-path> [field]
+#   keepass-picker-ctl has-totp <entry-path>
 #   keepass-picker-ctl target
 #   keepass-picker-ctl lock
 #   keepass-picker-ctl configure          # pick the database
@@ -212,6 +214,15 @@ case "$cmd" in
   insert)
     [[ $# -ge 1 ]] || die "usage: keepass-picker-ctl insert <entry-path> [field] [expect-window-address]"
     send "$(json_request cmd insert entry "$1" field "${2:-Password}" expect_window "${3:-}")" 60
+    ;;
+  copy)
+    # Onto the clipboard, for a bounded time. No window is involved.
+    [[ $# -ge 1 ]] || die "usage: keepass-picker-ctl copy <entry-path> [field]"
+    send "$(json_request cmd copy entry "$1" field "${2:-Password}")"
+    ;;
+  has-totp)
+    [[ $# -ge 1 ]] || die "usage: keepass-picker-ctl has-totp <entry-path>"
+    send "$(json_request cmd has-totp entry "$1")"
     ;;
   fill)
     # The whole sequence -- username, Tab, password -- in one action, guarded

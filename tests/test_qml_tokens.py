@@ -97,6 +97,18 @@ class Tokens(unittest.TestCase):
                     missing.append(f"{filename}: {singleton}.{token} does not exist")
         self.assertEqual(missing, [], "\n  " + "\n  ".join(missing))
 
+    def test_color_is_always_the_theme_s(self):
+        # Qt 6.12 exports a Color from QtQuick. Unqualified, the name resolves
+        # to that one and every theme colour comes out undefined.
+        bare = []
+        for filename in self.files:
+            with open(os.path.join(REPO, filename)) as fh:
+                for number, line in enumerate(fh, 1):
+                    code = line.split("//")[0]
+                    if re.search(r"(?<![.\w])Color\.", code):
+                        bare.append(f"{filename}:{number}")
+        self.assertEqual(bare, [], "use Commons.Color")
+
     def test_the_overlay_stays_loaded_so_its_callbacks_survive_hiding(self):
         # The overlay hides itself while pinentry is up. keepLoaded keeps the
         # component alive so the unlock reply has somewhere to land.

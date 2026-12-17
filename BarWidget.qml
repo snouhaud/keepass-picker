@@ -22,6 +22,8 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+// Qt 6.12 added a Color of its own to QtQuick, which hides the theme's.
+import qs.Commons as Commons
 import qs.Ui
 
 BarWidget {

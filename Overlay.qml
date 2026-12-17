@@ -16,6 +16,8 @@ import Quickshell.Io
 import Quickshell.Wayland
 import QtQuick
 import qs.Commons
+// Qt 6.12 added a Color of its own to QtQuick, which hides the theme's.
+import qs.Commons as Commons
 import qs.Ui
 
 Item {
@@ -59,6 +61,17 @@ Item {
   property string filterText: ""
   property int selectedIndex: 0
 
+  // "results" | "actions". Right opens what can be done with the entry under
+  // the cursor, Left goes back -- the shape of Strongbox's quick search.
+  property string view: "results"
+  property int actionIndex: 0
+  // The entry the actions are for, COPIED when the view opens. A search reply
+  // that lands late rebuilds the list and moves the cursor; what an action
+  // acts on must not move with it.
+  property var actionRow: null
+  // "unknown" | "yes" | "no". Whether the entry has a code, never the code.
+  property string totpState: "unknown"
+
   // "unknown" | "no-database" | "missing-database" | "locked" | "unlocked" | "engine-missing"
   property string state: "unknown"
   property string notice: ""
@@ -87,7 +100,7 @@ Item {
   property string targetAddress: ""
 
   // The window a paste will land in, in words you recognise. DISPLAY ONLY: the
-  // pane states it so a wrong window is caught before Enter rather than after.
+  // picker states it so a wrong window is caught before Enter rather than after.
   // It steers nothing. The title, not the class -- "foot" told you nothing the
   // first time it appeared in this UI.
   property string targetTitle: ""
@@ -99,7 +112,7 @@ Item {
 
   readonly property bool ready: root.state === "unlocked"
 
-  property color foreground: Color.menu.text
+  property color foreground: Commons.Color.menu.text
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property color faint: Qt.darker(foreground, 2.4)
 
@@ -108,10 +121,10 @@ Item {
   // token straight left the card with no body -- it read as a hole rather than
   // a surface. Tinted toward the ink, so it lifts on a dark theme and settles
   // on a light one without either being special-cased.
-  property color background: Qt.tint(Color.menu.background,
-                                     Qt.rgba(Color.menu.text.r, Color.menu.text.g,
-                                             Color.menu.text.b, 0.045))
-  property color scrim: Color.menu.scrim
+  property color background: Qt.tint(Commons.Color.menu.background,
+                                     Qt.rgba(Commons.Color.menu.text.r, Commons.Color.menu.text.g,
+                                             Commons.Color.menu.text.b, 0.045))
+  property color scrim: Commons.Color.menu.scrim
 
   // The ring is the theme ACCENT, the way the Tailscale panel rings itself.
   //
@@ -120,8 +133,8 @@ Item {
   // sets menu.border to hyprland.active-border-foreground, so the ring came out
   // grey. The width still comes from the theme; only the colour is forced.
   readonly property var themeBorder:
-    Border.surfaceSpec("menu", "border", Color.accent, Math.max(1, Style.space(2)))
-  property var borderSpec: ({ color: Color.accent,
+    Border.surfaceSpec("menu", "border", Commons.Color.accent, Math.max(1, Style.space(2)))
+  property var borderSpec: ({ color: Commons.Color.accent,
                               widths: root.themeBorder.widths,
                               gradient: null })
 
@@ -129,10 +142,10 @@ Item {
   // evergreen. What must NOT be used is Color.menu.selectedText, which the
   // theme sets to the accent: that is what painted the selected row's title
   // orange and doubled a signal the accent bar already carries.
-  readonly property color selectedBackground: Color.menu.selectedBackground
+  readonly property color selectedBackground: Commons.Color.menu.selectedBackground
   // Kept for the empty state's glyph, which is the one place an accent-tinted
   // mark is the subject rather than the chrome.
-  readonly property color selectedText: Color.menu.selectedText
+  readonly property color selectedText: Commons.Color.menu.selectedText
   readonly property int cornerRadius: Style.cornerRadius
   property string fontFamily: Style.font.menuFamily
   property int contentMargin: Style.spacing.panelPadding
@@ -152,10 +165,8 @@ Item {
   // exactly as tall as what it holds.
   property int rowHeight: titleMetrics.implicitHeight + userMetrics.implicitHeight
                           + Style.spacing.xs * 2
-  // Narrow enough that the pane sits directly beside the list. At 1080 the
-  // list stretched to meet a fixed pane and the space in between was dead.
-  property int cardWidth: Math.min(Style.space(820), panel.width - Style.gapsOut * 2)
-  readonly property int paneWidth: Style.space(250)
+  // One column, so a title and its site are read in one glance.
+  property int cardWidth: Math.min(Style.space(620), panel.width - Style.gapsOut * 2)
   // Two vertical rules for the whole card, and everything sits on one of them.
   //
   // markerInset -> the search magnifier and every row's bullet
@@ -182,14 +193,12 @@ Item {
   readonly property int chromeHeight: topBlock.height + bottomBlock.height
     + root.contentSpacing * 2
     + card.contentTopInset + card.contentBottomInset
-  // The pane has a floor of its own: a one-row result must not shrink the card
-  // until the details it is showing no longer fit beside it.
-  // Ten. Seven made the card a 2:1 strip; ten brings it near 5:3, which sits
-  // better on the screen, and the extra rows are still one glance rather than
-  // a scan. Past that, another keystroke beats a longer list.
-  readonly property int visibleRows: 10
-  readonly property int listHeight: Math.max(
-    root.rowHeight * 2,
+  // Eight rows are one glance; past that, another keystroke beats a longer list.
+  readonly property int visibleRows: 8
+  readonly property int listHeight: root.view === "actions"
+    ? actionsColumn.implicitHeight
+    : Math.max(
+    root.rowHeight * 3,
     Math.min(resultModel.count, root.visibleRows) * root.rowHeight)
   property int cardHeight: Math.min(
     Style.space(640),
@@ -206,6 +215,8 @@ Item {
     root.opened = true
     root.filterText = ""
     root.selectedIndex = 0
+    root.view = "results"
+    root.actionRow = null
     root.notice = ""
     root.unlockOffered = false
     root.totalMatches = 0
@@ -221,6 +232,8 @@ Item {
     root.opened = false
     resultModel.clear()
     root.filterText = ""
+    root.view = "results"
+    root.actionRow = null
     if (root.shell && typeof root.shell.hide === "function")
       root.shell.hide((root.manifest && root.manifest.id) || "mkelk.keepass-picker")
   }
@@ -246,7 +259,7 @@ Item {
     else if (reply.error) { root.state = "unknown"; root.notice = String(reply.error) }
     root.unlockedFor = Number(reply.unlocked_for || 0)
     // An unlocked vault with nothing typed should show your most-used, not a
-    // blank pane — that is what makes the common case need no typing at all.
+    // blank list — that is what makes the common case need no typing at all.
     if (root.state === "unlocked") root.runSearch()
     else if (root.state === "locked" && root.opened && !root.busy && !root.unlockOffered) {
       root.unlockOffered = true
@@ -264,6 +277,7 @@ Item {
   }
 
   function setFilter(next) {
+    root.view = "results"
     root.filterText = next
     root.selectedIndex = 0
     if (root.ready) searchDebounce.restart()
@@ -282,6 +296,7 @@ Item {
 
     if (reply.state && reply.state !== "unlocked") {
       root.state = String(reply.state)
+      root.view = "results"
       resultModel.clear()
       return
     }
@@ -346,33 +361,81 @@ Item {
          + root.escapeHtml(plain.slice(at + term.length))
   }
 
-  // What the pane prints, in three groups: what it is, where it is going, and
-  // what it will type. The rules between them are what stop the pane reading
-  // as one undifferentiated stack.
-  readonly property var paneIdentity: {
-    var r = root.currentRow
-    return r ? [{ label: "TITLE", shown: root.cleanTitle(r.title) }] : []
-  }
-
-  readonly property var paneTarget: {
-    if (!root.currentRow) return []
-    // One line. Hyprland gives a window's class and title and nothing else --
-    // there is no URL to show, so the page title is the nearest thing to a
-    // host, and the app is the part that matters. Elided rather than wrapped
-    // so a long page title cannot break mid-word or grow the pane.
-    return [{ label: "WILL TYPE INTO", shown: root.targetLabel, oneLine: true }]
-  }
-
-  // Always the same three, in the same order, whether or not the entry has
-  // them. A field that vanishes moves every label below it, and then the eye
-  // has to find each one again on every keystroke. An em dash says "this entry
-  // has none" in the same place the value would have been.
-  readonly property var paneCredential: {
-    var r = root.currentRow
+  // What can be done with an entry, in the order it is drawn. `keys` is the
+  // shortcut that does the same from the results, so this list is also where
+  // the shortcuts are learned.
+  //
+  // `on: false` dims a row and skips it. It is never removed: the rows below
+  // would move, and a place you have learned is worth keeping.
+  readonly property var actions: {
+    var r = root.actionRow
     if (!r) return []
-    return [{ label: "USERNAME", shown: String(r.username) || "—" },
-            { label: "URL",      shown: String(r.url) || "—" },
-            { label: "LAST USED", shown: root.relativeTime(r.lastUsed) }]
+    var user = r.username !== ""
+    var totp = root.totpState !== "no"
+    var url = root.webUrl(r.url) !== ""
+    return [
+      { id: "type-password", section: "TYPE INTO " + root.targetLabel.toUpperCase(),
+        glyph: "󰌆", label: "Password", keys: "Enter", on: true },
+      { id: "type-username", section: "", glyph: "󰀄", label: "Username",
+        keys: "Shift+Enter", on: user },
+      { id: "type-both", section: "", glyph: "󰌌", label: "Username, Tab, password",
+        keys: "Ctrl+Enter", on: user },
+      { id: "type-totp", section: "", glyph: "󰔛", label: "TOTP code",
+        keys: "Alt+Enter", on: totp },
+      { id: "copy-username", section: "COPY", glyph: "󰀄", label: "Username",
+        keys: "Ctrl+B", on: user },
+      { id: "copy-password", section: "", glyph: "󰌆", label: "Password",
+        keys: "Ctrl+C", on: true },
+      { id: "copy-totp", section: "", glyph: "󰔛", label: "TOTP code",
+        keys: "Ctrl+T", on: totp },
+      { id: "open-url", section: "OPEN", glyph: "󰖟", label: "Website",
+        keys: "Ctrl+U", on: url },
+      { id: "open-copy", section: "", glyph: "󰖟", label: "Website, and copy the password",
+        keys: "Ctrl+P", on: url }
+    ]
+  }
+
+  function showActions() {
+    var r = root.currentRow
+    if (!root.ready || !r) return
+    root.actionRow = { entryPath: String(r.entryPath), title: String(r.title),
+                       username: String(r.username), url: String(r.url),
+                       lastUsed: Number(r.lastUsed) }
+    root.actionIndex = 0
+    root.totpState = "unknown"
+    root.view = "actions"
+    totpProc.running = false
+    totpProc.command = [root.ctlPath, "has-totp", root.actionRow.entryPath]
+    totpProc.running = true
+  }
+
+  function applyTotp(raw) {
+    var reply = {}
+    try { reply = JSON.parse(raw) } catch (e) { reply = {} }
+    // An answer about the entry before this one says nothing about this one.
+    if (!reply.ok || !root.actionRow || reply.entry !== root.actionRow.entryPath) return
+    root.totpState = reply.totp ? "yes" : "no"
+    if (root.actions[root.actionIndex] && !root.actions[root.actionIndex].on) root.selectAction(1)
+  }
+
+  function selectAction(delta) {
+    var n = root.actions.length
+    for (var step = 1; step <= n; step++) {
+      var at = (root.actionIndex + delta * step + n * step) % n
+      if (root.actions[at].on) { root.actionIndex = at; return }
+    }
+  }
+
+  function run(id) {
+    if (id === "type-password") root.deliver("insert", "Password")
+    else if (id === "type-username") root.deliver("insert", "UserName")
+    else if (id === "type-both") root.deliver("fill")
+    else if (id === "type-totp") root.deliver("insert", "TOTP")
+    else if (id === "copy-username") root.copyField("UserName")
+    else if (id === "copy-password") root.copyField("Password")
+    else if (id === "copy-totp") root.copyField("TOTP")
+    else if (id === "open-url") root.openUrl(false)
+    else if (id === "open-copy") root.openUrl(true)
   }
 
   // "unlocked 4m", the way the shipped plugins state a live connection.
@@ -385,7 +448,7 @@ Item {
 
   // "chromium", "org.gnome.Nautilus" -> "Chromium", "Nautilus". The class is
   // never the whole label and never explains a key -- it only names the app
-  // the pane is about to type into.
+  // the picker is about to type into.
   //
   // A Chromium-family web app is the one case where the class DOES carry a
   // host: "chrome-mail.google.com__mail_u_0_-Profile_1". Taking the last
@@ -418,13 +481,15 @@ Item {
     return root.targetTitle || "no window focused"
   }
 
-  // The row the pane describes. A binding rather than a stored copy, so it
-  // follows the cursor without anything having to remember to update it.
+  // The row under the cursor.
   readonly property var currentRow:
     (root.selectedIndex >= 0 && root.selectedIndex < resultModel.count)
       ? resultModel.get(root.selectedIndex) : null
 
-  // "3 days ago". Coarse on purpose: the pane is settling which of three
+  // What a key acts on: the entry whose actions are open, else the cursor's.
+  readonly property var subject: root.view === "actions" ? root.actionRow : root.currentRow
+
+  // "3 days ago". Coarse on purpose: it is settling which of three
   // identically named entries is the live one, and an exact timestamp is more
   // digits than that question needs.
   function relativeTime(epochSeconds) {
@@ -444,20 +509,33 @@ Item {
 
   // Only http and https. The URL comes out of the vault, and xdg-open will
   // cheerfully hand a file:// or a custom scheme to whatever claims it.
-  function openUrl() {
-    var row = root.currentRow
-    if (!row || !row.url) return
-    var url = String(row.url)
-    if (!/^https?:\/\//i.test(url)) {
-      if (/^[a-z][a-z0-9+.-]*:/i.test(url)) return   // some other scheme: no
-      url = "https://" + url
-    }
+  function webUrl(raw) {
+    var url = String(raw)
+    if (!url) return ""
+    if (/^https?:\/\//i.test(url)) return url
+    if (/^[a-z][a-z0-9+.-]*:/i.test(url)) return ""   // some other scheme: no
+    return "https://" + url
+  }
+
+  function openUrl(andCopy) {
+    var row = root.subject
+    var url = row ? root.webUrl(row.url) : ""
+    if (!url) return
+    if (andCopy) Quickshell.execDetached(root.ctl(["copy", String(row.entryPath), "Password"]))
     root.dismiss()
     // The absolute path: the shell's PATH has user-writable directories ahead
     // of /usr/bin, and this is the one program the plugin runs that the agent
     // does not resolve for it.
     Quickshell.execDetached({ command: ["/usr/bin/xdg-open", url],
                               clearEnvironment: true, environment: root.ctlEnvironment })
+  }
+
+  // The agent puts it on the clipboard and says so; the value never comes here.
+  function copyField(field) {
+    if (!root.ready || !root.subject) return
+    var entryPath = String(root.subject.entryPath)
+    root.dismiss()
+    Quickshell.execDetached(root.ctl(["copy", entryPath, field]))
   }
 
   // Hosts are what you recognise; the scheme and path are noise at this size.
@@ -474,12 +552,17 @@ Item {
     resultList.positionViewAtIndex(root.selectedIndex, ListView.Contain)
   }
 
+  function move(delta) {
+    if (root.view === "actions") root.selectAction(delta)
+    else root.select(delta)
+  }
+
   // Dismiss FIRST, then type. That order is what returns keyboard focus to the
   // window the credential is meant for. The captured address travels with the
   // request so the agent can refuse if focus moved in between.
   function deliver(mode, field) {
-    if (root.selectedIndex < 0 || root.selectedIndex >= resultModel.count) return
-    var entryPath = resultModel.get(root.selectedIndex).entryPath
+    if (!root.ready || !root.subject) return
+    var entryPath = String(root.subject.entryPath)
     var target = root.targetAddress
     root.dismiss()
     if (mode === "fill")
@@ -534,25 +617,25 @@ Item {
   // Footer text is StyledText so the key names can carry the accent colour.
   // Without that the footer was caption-sized dim text sitting under a row of
   // caption-sized dim text, and read as one more entry rather than as chrome.
-  readonly property string keyColor: Color.accent
+  readonly property string keyColor: Commons.Color.accent
 
   function key(name) {
     return "<font color=\"" + root.keyColor + "\">" + name + "</font>"
   }
 
-  // One line, the same in every window, every time.
-  //
-  // Enter delivers; the modifier picks the field. That is the whole rule, and
-  // it is why there is nothing here about which window you are in: a footer
-  // that changes is a footer you have to read, and a key that changes is one
-  // you have to think about before pressing.
+  // The few keys that matter in this view. The rest are in the actions, each
+  // beside what it does.
   readonly property var footerHints: {
-    if (!root.ready || resultModel.count === 0) return []
+    if (!root.ready) return []
+    if (root.view === "actions")
+      return [{ name: "Enter", what: "run" },
+              { name: "←",     what: "results" },
+              { name: "Esc",   what: "back" }]
+    if (resultModel.count === 0) return []
     return [{ name: "Enter",      what: "password" },
-            { name: "Shift+Enter", what: "username" },
-            { name: "Ctrl+Enter",  what: "both" },
-            { name: "Alt+Enter",   what: "TOTP" },
-            { name: "Ctrl+L",      what: "lock" }]
+            { name: "Ctrl+Enter", what: "both" },
+            { name: "→",          what: "all actions" },
+            { name: "Ctrl+L",     what: "lock" }]
   }
 
   // Never drawn. They exist so rowHeight is the height of a real title over a
@@ -603,6 +686,13 @@ Item {
     clearEnvironment: true
     environment: root.ctlEnvironment
     stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.applyResults(text) }
+  }
+
+  Process {
+    id: totpProc
+    clearEnvironment: true
+    environment: root.ctlEnvironment
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.applyTotp(text) }
   }
 
   Process {
@@ -672,29 +762,49 @@ Item {
         Keys.priority: Keys.BeforeItem
         Keys.onPressed: function(event) {
           if (event.key === Qt.Key_Escape) {
-            if (root.filterText) root.setFilter("")
+            if (root.view === "actions") root.view = "results"
+            else if (root.filterText) root.setFilter("")
             else root.dismiss()
             event.accepted = true
           } else if (event.key === Qt.Key_Down) {
-            root.select(1); event.accepted = true
+            root.move(1); event.accepted = true
           } else if (event.key === Qt.Key_Up) {
-            root.select(-1); event.accepted = true
+            root.move(-1); event.accepted = true
+          } else if (event.key === Qt.Key_Right) {
+            if (root.view === "results") root.showActions()
+            event.accepted = true
+          } else if (event.key === Qt.Key_Left) {
+            root.view = "results"; event.accepted = true
           } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
             // Enter delivers; the modifier picks the field. One rule, and the
-            // same rule in every window.
+            // same rule in every window. Alone in the actions, it runs the
+            // one under the cursor.
             if (event.modifiers & Qt.ControlModifier) root.deliver("fill")
             else if (event.modifiers & Qt.ShiftModifier) root.deliver("insert", "UserName")
             else if (event.modifiers & Qt.AltModifier) root.deliver("insert", "TOTP")
+            else if (root.view === "actions") root.run(root.actions[root.actionIndex].id)
             else root.activate()
             event.accepted = true
           } else if (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab) {
             // What a picker normally does with Tab. It used to paste the
             // username, which is an arbitrary meaning for a key that means
             // "next" everywhere else.
-            root.select((event.modifiers & Qt.ShiftModifier) ? -1 : 1)
+            root.move((event.modifiers & Qt.ShiftModifier) ? -1 : 1)
             event.accepted = true
           } else if (event.key === Qt.Key_U && (event.modifiers & Qt.ControlModifier)) {
-            root.openUrl()
+            root.openUrl(false)
+            event.accepted = true
+          } else if (event.key === Qt.Key_P && (event.modifiers & Qt.ControlModifier)) {
+            root.openUrl(true)
+            event.accepted = true
+          } else if (event.key === Qt.Key_B && (event.modifiers & Qt.ControlModifier)) {
+            root.copyField("UserName")
+            event.accepted = true
+          } else if (event.key === Qt.Key_C && (event.modifiers & Qt.ControlModifier)) {
+            root.copyField("Password")
+            event.accepted = true
+          } else if (event.key === Qt.Key_T && (event.modifiers & Qt.ControlModifier)) {
+            root.copyField("TOTP")
             event.accepted = true
           } else if (event.key === Qt.Key_L && (event.modifiers & Qt.ControlModifier)) {
             lockProc.running = true
@@ -772,19 +882,14 @@ Item {
               elide: Text.ElideRight
             }
 
-            // How many matched, where you are looking rather than buried in
-            // the footer.
+            // The vault is live, and for how long it has been.
             Text {
               id: countLabel
               textFormat: Text.PlainText
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
-              visible: root.ready && resultModel.count > 0
-              text: {
-                var counted = root.shownMatches + " / " + root.totalMatches
-                return root.ready ? counted + "  ·  " + root.shortAge(root.unlockedFor)
-                                  : counted
-              }
+              visible: root.ready
+              text: root.shortAge(root.unlockedFor)
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.body
@@ -804,6 +909,46 @@ Item {
               width: parent.width
               anchors.verticalCenter: parent.verticalCenter
               strength: 0.18
+            }
+          }
+
+          // What the list is, and where Enter sends the password. Typing it
+          // into the wrong window is the expensive mistake, so the window is
+          // named beside the results rather than left to be remembered.
+          Item {
+            width: parent.width
+            height: listLabel.implicitHeight
+            visible: root.ready && root.view === "results" && resultModel.count > 0
+
+            Text {
+              id: listLabel
+              textFormat: Text.PlainText
+              anchors.left: parent.left
+              anchors.leftMargin: root.markerInset
+              text: {
+                if (!root.filterText) return "MOST USED"
+                var n = root.totalMatches
+                if (root.shownMatches < n) return root.shownMatches + " OF " + n + " MATCHES"
+                return n === 1 ? "1 MATCH" : n + " MATCHES"
+              }
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              font.letterSpacing: Style.font.caption * 0.1
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              anchors.left: listLabel.right
+              anchors.leftMargin: Style.spacing.xl
+              anchors.right: parent.right
+              anchors.rightMargin: Style.spacing.sm
+              horizontalAlignment: Text.AlignRight
+              text: "types into " + root.targetLabel
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              elide: Text.ElideRight
             }
           }
 
@@ -840,17 +985,12 @@ Item {
             anchors.bottomMargin: root.contentSpacing
             visible: root.ready
 
-            // The pane is only meaningful with a row to describe. With nothing
-            // matched the list takes the full width and the empty state centres
-            // on it, rather than sitting beside a blank column of labels.
-            readonly property bool paneVisible: resultModel.count > 0
-
             ListView {
               id: resultList
               anchors.left: parent.left
               anchors.top: parent.top
-              anchors.right: resultsArea.paneVisible ? paneRule.left : parent.right
-              anchors.rightMargin: resultsArea.paneVisible ? Style.spacing.lg : 0
+              anchors.right: parent.right
+              visible: root.view === "results"
               // A whole number of rows. Anchored to the bottom it showed six
               // rows and the top half of a seventh, and a row cut through its
               // own glyphs is worse than no row.
@@ -892,7 +1032,7 @@ Item {
                   anchors.top: parent.top
                   anchors.bottom: parent.bottom
                   width: root.barWidth
-                  color: Color.accent
+                  color: Commons.Color.accent
                   visible: rowItem.current
                 }
 
@@ -921,17 +1061,16 @@ Item {
                     width: Style.space(5)
                     height: width
                     rotation: 45
-                    color: rowItem.current ? Color.accent : root.faint
+                    color: rowItem.current ? Commons.Color.accent : root.faint
                   }
                 }
 
                 // Which field the search hit, when it was not the title. A
-                // glyph rather than a sentence: the pane spells it out for the
-                // one row you are actually looking at.
+                // glyph rather than a sentence, so it costs the title nothing.
                 Text {
                   id: whyGlyph
-                  anchors.right: parent.right
-                  anchors.rightMargin: Style.spacing.sm
+                  anchors.right: siteText.left
+                  anchors.rightMargin: siteText.text ? Style.spacing.md : 0
                   anchors.verticalCenter: parent.verticalCenter
                   visible: model.why !== "title" && model.why !== "path"
                   text: model.why === "url" ? "󰖟"
@@ -942,11 +1081,27 @@ Item {
                   font.pixelSize: Style.font.body
                 }
 
+                // The site, which is what tells two accounts with the same
+                // title apart. Capped, so it never costs the title its line.
+                Text {
+                  id: siteText
+                  textFormat: Text.PlainText
+                  anchors.right: parent.right
+                  anchors.rightMargin: Style.spacing.sm
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: Math.min(implicitWidth, rowItem.width * 0.38)
+                  text: root.shortUrl(model.url)
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  elide: Text.ElideRight
+                }
+
                 Item {
                   id: rowText
                   anchors.left: rowMarker.right
                   anchors.leftMargin: root.glyphGap
-                  anchors.right: whyGlyph.visible ? whyGlyph.left : parent.right
+                  anchors.right: whyGlyph.visible ? whyGlyph.left : siteText.left
                   anchors.rightMargin: Style.spacing.xl
                   anchors.verticalCenter: parent.verticalCenter
                   height: titleText.implicitHeight + userText.implicitHeight
@@ -1005,141 +1160,127 @@ Item {
               }
             }
 
-            Rectangle {
-              id: paneRule
-              visible: resultsArea.paneVisible
-              width: Math.max(1, Style.spacing.hairline)
-              anchors.right: detailPane.left
-              anchors.rightMargin: Style.spacing.lg
-              anchors.top: parent.top
-              anchors.bottom: parent.bottom
-              // Down to the footer rule rather than to the last row: the gap
-              // below it is the footer's breathing room, not a margin the
-              // divider should respect.
-              anchors.bottomMargin: -(root.contentSpacing + Style.spacing.xxl / 2)
-              color: root.foreground
-              opacity: 0.12
-            }
-
-            // The confirmation pane.
-            //
-            // Typing a password into the wrong field is the expensive mistake
-            // this plugin can make, and a vault with four entries called "GGL
-            // creds" invites it. This states what is about to be typed and
-            // where, which is enough to commit without revealing anything: it
-            // shows only the title, username and URL the agent already returns.
-            // NO SECRET IS FETCHED OR DISPLAYED HERE, and there is no
-            // reveal -- that would need the password to cross into QML, which
-            // is the one thing this plugin exists to avoid.
-            //
-            // It is information, not behaviour. Enter still means password in
-            // every window; the pane only lets you see which window that is.
-            Item {
-              id: detailPane
-              visible: resultsArea.paneVisible
-              width: root.paneWidth
+            // The actions, for one entry. NO SECRET IS FETCHED OR DRAWN HERE,
+            // and there is no reveal: that would need the value to cross into
+            // QML, which is the one thing this plugin exists to avoid.
+            Column {
+              id: actionsColumn
+              anchors.left: parent.left
               anchors.right: parent.right
               anchors.top: parent.top
-              anchors.bottom: parent.bottom
-              clip: true
+              visible: root.view === "actions"
+              spacing: 0
 
-              Column {
-                id: paneColumn
-                width: parent.width
-                spacing: 0
+              Text {
+                textFormat: Text.PlainText
+                x: root.markerInset
+                width: parent.width - x - Style.spacing.sm
+                text: root.actionRow ? root.cleanTitle(root.actionRow.title) : ""
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.title
+                elide: Text.ElideRight
+              }
 
-                // Labels are small, spaced-out and faint; values are body-sized
-                // and wrap rather than truncate. The pane is the one place the
-                // whole string is guaranteed readable, so nothing here elides.
-                Component {
-                  id: paneField
+              Text {
+                textFormat: Text.PlainText
+                x: root.markerInset
+                width: parent.width - x - Style.spacing.sm
+                text: {
+                  var r = root.actionRow
+                  if (!r) return ""
+                  var parts = [r.username || "no username stored"]
+                  if (r.url) parts.push(root.shortUrl(r.url))
+                  parts.push(r.lastUsed ? "used " + root.relativeTime(r.lastUsed) : "never used")
+                  return parts.join("  ·  ")
+                }
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                elide: Text.ElideRight
+              }
 
-                  Column {
-                    width: paneColumn.width
-                    // The system's label-to-value gap. Each field reads as one
-                    // unit and the rules do the separating.
-                    spacing: Style.spacing.labelGap
-                    bottomPadding: Style.spacing.md
+              Repeater {
+                model: root.actions
 
-                    Text {
-                      textFormat: Text.PlainText
-                      text: modelData.label
-                      color: root.faint
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.caption
-                      font.letterSpacing: Style.font.caption * 0.16
+                Column {
+                  id: actionItem
+                  width: actionsColumn.width
+                  readonly property bool current: index === root.actionIndex
+
+                  Text {
+                    textFormat: Text.PlainText
+                    x: root.markerInset
+                    width: parent.width - x
+                    visible: modelData.section !== ""
+                    topPadding: Style.spacing.xl
+                    bottomPadding: Style.spacing.xs
+                    text: modelData.section
+                    color: root.dim
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.letterSpacing: Style.font.caption * 0.1
+                    elide: Text.ElideRight
+                  }
+
+                  Rectangle {
+                    width: parent.width
+                    height: actionLabel.implicitHeight + Style.spacing.sm * 2
+                    color: actionItem.current ? root.selectedBackground : "transparent"
+
+                    Rectangle {
+                      width: root.barWidth
+                      height: parent.height
+                      color: Commons.Color.accent
+                      visible: actionItem.current
                     }
 
                     Text {
-                      textFormat: Text.PlainText
-                      width: parent.width
-                      text: modelData.shown
-                      // A value is a value. Dimming "never" or "—" made a
-                      // stated fact look like a disabled control.
-                      color: root.foreground
+                      id: actionGlyph
+                      anchors.left: parent.left
+                      anchors.leftMargin: root.markerInset
+                      anchors.verticalCenter: parent.verticalCenter
+                      width: root.glyphColumn
+                      horizontalAlignment: Text.AlignHCenter
+                      text: modelData.glyph
+                      color: !modelData.on ? root.faint
+                           : actionItem.current ? Commons.Color.accent : root.dim
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.body
-                      // Word boundaries, falling back to anywhere only for a
-                      // single word too long for the column -- a URL. Breaking
-                      // "manager" across two lines was WrapAnywhere doing
-                      // exactly what it was told.
-                      wrapMode: modelData.oneLine ? Text.NoWrap : Text.Wrap
-                      maximumLineCount: modelData.oneLine ? 1 : 3
+                    }
+
+                    Text {
+                      id: actionLabel
+                      textFormat: Text.PlainText
+                      anchors.left: actionGlyph.right
+                      anchors.leftMargin: root.glyphGap
+                      anchors.right: actionKeys.left
+                      anchors.rightMargin: Style.spacing.md
+                      anchors.verticalCenter: parent.verticalCenter
+                      text: modelData.label
+                      color: modelData.on ? root.foreground : root.faint
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.body
                       elide: Text.ElideRight
                     }
-                  }
-                }
 
-                Component {
-                  id: paneRuleRow
-
-                  Item {
-                    width: paneColumn.width
-                    height: Style.spacing.xl
-
-                    PanelSeparator {
-                      width: parent.width
+                    Text {
+                      id: actionKeys
+                      textFormat: Text.PlainText
+                      anchors.right: parent.right
+                      anchors.rightMargin: Style.spacing.sm
                       anchors.verticalCenter: parent.verticalCenter
-                      strength: 0.14
+                      text: modelData.keys
+                      color: modelData.on ? root.dim : root.faint
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
                     }
-                  }
-                }
 
-                Repeater { model: root.paneIdentity; delegate: paneField }
-                Loader { sourceComponent: paneRuleRow }
-                Repeater { model: root.paneTarget; delegate: paneField }
-                Loader { sourceComponent: paneRuleRow }
-                Repeater { model: root.paneCredential; delegate: paneField }
-
-                // The one action that belongs to the pane rather than to the
-                // whole picker, so it lives here instead of lengthening a
-                // footer that is meant to stay the same in every window.
-                Loader { sourceComponent: paneRuleRow }
-
-                // Always here, dimmed when there is nothing to open. Removing
-                // it changed the pane's height as the selection moved, which
-                // made the whole right-hand column twitch on every keystroke.
-                Row {
-                  id: paneAction
-                  spacing: 0
-                  readonly property bool armed:
-                    root.currentRow !== null && String(root.currentRow.url) !== ""
-
-                  Text {
-                    textFormat: Text.PlainText
-                    width: Style.space(52)
-                    text: "Ctrl+U"
-                    color: paneAction.armed ? Color.accent : root.faint
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.caption
-                  }
-
-                  Text {
-                    textFormat: Text.PlainText
-                    text: "open URL"
-                    color: paneAction.armed ? root.dim : root.faint
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.caption
+                    MouseArea {
+                      anchors.fill: parent
+                      enabled: modelData.on
+                      onClicked: root.run(modelData.id)
+                    }
                   }
                 }
               }
@@ -1150,7 +1291,7 @@ Item {
               anchors.centerIn: parent
               width: parent.width
               spacing: Style.space(8)
-              visible: resultModel.count === 0
+              visible: root.view === "results" && resultModel.count === 0
 
               Text {
                 text: "󰌿"
@@ -1226,7 +1367,7 @@ Item {
                 Text {
                   textFormat: Text.PlainText
                   text: modelData.name
-                  color: Color.accent
+                  color: Commons.Color.accent
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.bodySmall
                 }

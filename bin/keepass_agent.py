@@ -65,6 +65,7 @@ DEFAULTS = {
     "frecency": True,         # remember what you use, to order what you see
     "fill_sequence": "{USERNAME}{TAB}{PASSWORD}",
     "fill_step_delay": 0.12,
+    "clipboard_clear": 20,    # seconds a copied field stays on the clipboard
     "pinentry": "",           # blank picks the best available; see ask_password
     "pinentry_icon_theme": "",   # blank prefers a monochrome set over the theme's
     "mask_character": "\u00b7",  # what stands in for each typed character
@@ -109,6 +110,8 @@ def validate_config(cfg):
     number("pre_type_delay", 0.0, MAX_DELAY)
     number("fill_step_delay", 0.0, MAX_DELAY)
     number("idle_timeout", 0.0, 86400.0 * 7)
+    # Never 0 ("keep it"): a copied secret always has an end.
+    number("clipboard_clear", 1.0, 120.0)
     number("max_results", 1, 1000)
     cfg["max_results"] = int(cfg["max_results"])
     for key in ("database", "paste_key", "fill_sequence", "pinentry",
@@ -1003,8 +1006,64 @@ def paste(secret, cfg, expect_window=""):
     return proc.returncode == 0
 
 
+class Clipboard:
+    """The one copied field, owned by a wl-copy this agent can end.
+
+    A paste holds the clipboard for a fraction of a second; a copy has to last
+    until you press Ctrl+V yourself. So it gets an end that does not depend on
+    this process: wl-copy runs under timeout(1), which kills it when the time
+    is up even if the agent has been killed first. Locking the vault, copying
+    something else from it, or the agent exiting ends it sooner. Copying
+    anything elsewhere also ends it -- wl-copy exits when it loses ownership,
+    so clearing never wipes what another application put there.
+    """
+
+    def __init__(self):
+        self.proc = None
+
+    def hold(self, secret, seconds):
+        self.clear()
+        wl_copy, timeout = system_binary("wl-copy"), system_binary("timeout")
+        if wl_copy is None or timeout is None:
+            return False
+        try:
+            # stdin, never argv; --sensitive keeps it out of clipboard history.
+            self.proc = subprocess.Popen(
+                [timeout, "--kill-after=1", f"{seconds:g}", wl_copy,
+                 "--type", "text/plain", "--sensitive", "--foreground"],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True)
+            self.proc.stdin.write(secret.encode())
+            self.proc.stdin.close()
+        except OSError:
+            self.clear()
+            return False
+        # An owner that died at once (no compositor) copied nothing; saying
+        # "copied" would have you paste whatever was there before.
+        time.sleep(0.1)
+        if self.proc.poll() is not None:
+            self.proc = None
+            return False
+        return True
+
+    def collect(self):
+        """Reap an owner that has ended on its own, so none stays a zombie."""
+        if self.proc is not None and self.proc.poll() is not None:
+            self.proc = None
+
+    def clear(self):
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                reap(self.proc, 0)
+            self.proc = None
+
+
+COPY_LABELS = {"username": "Username", "password": "Password", "totp": "TOTP code"}
+
+
 class Agent:
     def __init__(self):
+        self.clipboard = Clipboard()
         self.cfg = load_config()
         self.vault = Vault(self.cfg["database"])
         self.last_activity = time.monotonic()
@@ -1030,6 +1089,7 @@ class Agent:
         remaining = self.idle_remaining()
         if remaining is not None and remaining <= 0 and self.vault.unlocked:
             log("idle timeout reached")
+            self.clipboard.clear()
             self.vault.lock()
             self.entry_index = None
             self.meta_cache = {}
@@ -1052,6 +1112,7 @@ class Agent:
             }
 
         if cmd == "lock":
+            self.clipboard.clear()
             self.vault.lock()
             self.entry_index = None
             self.meta_cache = {}
@@ -1099,6 +1160,30 @@ class Agent:
                 return {"ok": False,
                         "error": f"{name} is not a field this agent will type"}
             return self.deliver(entry, [("field", name)], request)
+
+        if cmd == "copy":
+            self.require_unlocked()
+            entry = str(request.get("entry", ""))
+            name = str(request.get("field", "Password"))
+            if not entry:
+                return {"ok": False, "error": "no entry given"}
+            if not self.field_allowed(name):
+                return {"ok": False,
+                        "error": f"{name} is not a field this agent will copy"}
+            return self.copy(entry, name)
+
+        if cmd == "has-totp":
+            # Whether, never what: the code is computed and dropped here, so
+            # the picker can dim an action that would only fail.
+            self.require_unlocked()
+            entry = str(request.get("entry", ""))
+            has = False
+            if entry and self.field_allowed("TOTP"):
+                try:
+                    has = bool(self.vault.totp(entry))
+                except LockedError:
+                    self.require_unlocked()
+            return {"ok": True, "entry": entry, "totp": has}
 
         if cmd == "fill":
             self.require_unlocked()
@@ -1201,11 +1286,7 @@ class Agent:
                 time.sleep(float(self.cfg.get("fill_step_delay", 0.12)))
                 continue
 
-            if value == "TOTP":
-                secret = self.vault.totp(entry)
-            else:
-                secret = self.vault.field(entry, value)
-            self.touch()
+            secret = self.fetch(entry, value)
             if not secret:
                 if not delivered_any:
                     return {"ok": False,
@@ -1229,6 +1310,41 @@ class Agent:
         if delivered_any:
             self.record_use(entry)
         return {"ok": True}
+
+    def fetch(self, entry, name):
+        if name.lower() == "totp":
+            secret = self.vault.totp(entry)
+        else:
+            secret = self.vault.field(entry, name)
+        self.touch()
+        return secret
+
+    def copy(self, entry, name):
+        """Put one field on the clipboard for a bounded time.
+
+        The picker has closed by the time this answers, so the outcome is a
+        notification. It names the field, never the entry or the value.
+        """
+        label = COPY_LABELS.get(name.lower(), name)
+        try:
+            secret = self.fetch(entry, name)
+        except LockedError as exc:
+            notify("KeePass Picker", f"{label} not copied: "
+                   + ("the vault is locked." if not self.vault.unlocked
+                      else "this entry has none that can be used."))
+            raise exc
+        if not secret:
+            notify("KeePass Picker", f"{label} not copied: it is empty.")
+            return {"ok": False, "error": f"{name} is empty for that entry"}
+        seconds = float(self.cfg["clipboard_clear"])
+        ok = self.clipboard.hold(secret, seconds)
+        del secret
+        if not ok:
+            notify("KeePass Picker", f"{label} not copied: the clipboard refused it.")
+            return {"ok": False, "error": "could not copy"}
+        notify("KeePass Picker", f"{label} copied. Clears in {seconds:g} seconds.")
+        self.record_use(entry)
+        return {"ok": True, "clears_in": seconds}
 
     def build_index(self):
         self.meta_cache = {}
@@ -1336,6 +1452,7 @@ class Agent:
         self.config_stamp = stamp
         self.cfg = load_config()
         if self.cfg["database"] != self.vault.database:
+            self.clipboard.clear()
             self.vault.lock()
             self.vault = Vault(self.cfg["database"])
             self.entry_index = None
@@ -1412,6 +1529,7 @@ class Agent:
         try:
             while True:
                 self.expire_if_idle()
+                self.clipboard.collect()
                 self.publish()
                 if not self.owns(path):
                     # Our socket was removed or replaced -- the runtime dir was
@@ -1428,6 +1546,7 @@ class Agent:
                 finally:
                     conn.close()
         finally:
+            self.clipboard.clear()
             self.vault.lock()
             self.entry_index = None
             self.published = None
