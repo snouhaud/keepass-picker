@@ -19,7 +19,8 @@ questions.
   breaks ties. The matched characters are highlighted, and a row says when it
   matched on the URL or the username rather than the title.
 - **Everything else is one key away.** `→` lists what can be done with an
-  entry: type or copy its username, password or TOTP code, or open its site.
+  entry: type or copy its username, password, TOTP code or additional
+  attributes, or open its site.
   Each action shows the shortcut that does it directly.
 - **You see where the password is going before you press Enter.** The picker
   names the app that has focus, so a password never lands in the wrong field —
@@ -116,6 +117,7 @@ query shows the entries you use most, and every keystroke narrows the list.
 | `Alt+Enter` | Type the current **TOTP** code |
 | `→` / `←` | Open the entry's actions / back to the results |
 | `Ctrl+B` `Ctrl+C` `Ctrl+T` | Copy the username, password or TOTP code |
+| `Enter` / `Ctrl+C` on an additional attribute | Type it / copy it |
 | `Ctrl+U` | Open the entry's URL (`http`/`https` only) |
 | `Ctrl+P` | Open the URL and copy the password |
 | `↑` `↓` / `Tab` `Shift+Tab` | Move through the results or the actions |
@@ -130,8 +132,9 @@ move to a second field; it carries no trailing Enter, so nothing runs.
 Each row is the entry's title over its username, with its site on the right.
 The line above the list names the app that will receive what you type. The
 actions show the entry's username, site and last use, and dim what it does not
-have. Whether it has a TOTP code is all the picker is told; the code itself is
-never shown.
+have. Its additional attributes (KeePassXC's _Advanced_ tab) come last, by name.
+Whether there is a TOTP code and what the attributes are called is all the
+picker is told; no code and no value is ever shown.
 
 A copied field clears itself after 20 seconds (`clipboard_clear`), or as soon
 as the vault locks. Copying anything else in the meantime is left alone.
@@ -174,7 +177,7 @@ or an environment variable, and never kept in a store that hands it back.
 **What the agent will and will not do.** It answers `search` with entry paths,
 usernames and URLs. When asked to `insert`, it fetches the field and pastes it
 itself — **no secret ever crosses the socket, and no secret ever enters QML.**
-It will fetch `UserName`, `Password` and the current TOTP code and nothing else; a request
+It will fetch `UserName`, `Password`, the current TOTP code and the entry's additional attributes, and nothing else; a request
 for `Notes` or any other field is refused (`allowed_fields`). Notes routinely
 hold PINs, PUKs, API keys and recovery codes, so they are never fetched,
 displayed, stored or typed.
@@ -200,6 +203,15 @@ on stdin to `wl-copy --sensitive`, run under `timeout`, so it ends on time even
 if the agent is killed. Locking, quitting or another copy ends it sooner. Until
 then any application you use can read it; typing into the window is the safer
 of the two. No window is checked, because none is involved.
+
+**Additional attributes.** An attribute is served only if it is on the list the
+agent made for that entry. `keepassxc-cli` has no command that lists names, so
+the agent reads them from `show --all`, notes included, and keeps only the
+names the cli then confirms: a note line reading `PIN: 1234` is not an
+attribute and goes no further than the agent. The TOTP seed, passkey keys and
+KeePassXC's own bookkeeping are never offered or served. A value of several
+lines can be copied but not typed. Set `"custom_attributes": false` to turn all
+of this off.
 
 **What it runs, from where, and with what.** Only programs in `/usr/bin`, each
 by its absolute path, after checking that root owns the file and every
@@ -272,6 +284,7 @@ never a password.
 | `idle_timeout` | `900` | Seconds of inactivity before the vault re-locks; `0` disables |
 | `search_notes` | `true` | `false` drops hits that matched only in the notes |
 | `allowed_fields` | `["UserName", "Password", "TOTP"]` | The only fields the agent will fetch and type. `TOTP` is read with `show -t` and only a 6–8 digit (or Steam) code is ever pasted. A config saved earlier keeps its old list: add `TOTP` by hand |
+| `custom_attributes` | `true` | Offer the entry's additional attributes |
 | `frecency` | `true` | Remember what you use, to order what you see |
 | `max_results` | `60` | Applied after ranking, never before |
 | `clipboard_clear` | `20` | Seconds a copied field stays on the clipboard. 1 to 120 |

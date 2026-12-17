@@ -71,6 +71,8 @@ Item {
   property var actionRow: null
   // "unknown" | "yes" | "no". Whether the entry has a code, never the code.
   property string totpState: "unknown"
+  // Names of its additional attributes, never their values.
+  property var attributeNames: []
 
   // "unknown" | "no-database" | "missing-database" | "locked" | "unlocked" | "engine-missing"
   property string state: "unknown"
@@ -373,7 +375,7 @@ Item {
     var user = r.username !== ""
     var totp = root.totpState !== "no"
     var url = root.webUrl(r.url) !== ""
-    return [
+    var list = [
       { id: "type-password", section: "TYPE INTO " + root.targetLabel.toUpperCase(),
         glyph: "󰌆", label: "Password", keys: "Enter", on: true },
       { id: "type-username", section: "", glyph: "󰀄", label: "Username",
@@ -393,7 +395,17 @@ Item {
       { id: "open-copy", section: "", glyph: "󰖟", label: "Website, and copy the password",
         keys: "Ctrl+P", on: url }
     ]
+    // Last, because they arrive a moment after the view opens: nothing above
+    // them moves.
+    return list.concat(root.attributeNames.map(function(name, i) {
+      return { id: "attribute", field: "attr:" + name, glyph: "󰓹", label: name,
+               section: i === 0 ? "ADDITIONAL ATTRIBUTES" : "",
+               keys: "Enter / Ctrl+C", on: true }
+    }))
   }
+
+  readonly property var currentAction:
+    root.view === "actions" ? (root.actions[root.actionIndex] || null) : null
 
   function showActions() {
     var r = root.currentRow
@@ -403,18 +415,20 @@ Item {
                        lastUsed: Number(r.lastUsed) }
     root.actionIndex = 0
     root.totpState = "unknown"
+    root.attributeNames = []
     root.view = "actions"
-    totpProc.running = false
-    totpProc.command = [root.ctlPath, "has-totp", root.actionRow.entryPath]
-    totpProc.running = true
+    detailsProc.running = false
+    detailsProc.command = [root.ctlPath, "details", root.actionRow.entryPath]
+    detailsProc.running = true
   }
 
-  function applyTotp(raw) {
+  function applyDetails(raw) {
     var reply = {}
     try { reply = JSON.parse(raw) } catch (e) { reply = {} }
     // An answer about the entry before this one says nothing about this one.
     if (!reply.ok || !root.actionRow || reply.entry !== root.actionRow.entryPath) return
     root.totpState = reply.totp ? "yes" : "no"
+    root.attributeNames = (reply.attributes || []).map(String)
     if (root.actions[root.actionIndex] && !root.actions[root.actionIndex].on) root.selectAction(1)
   }
 
@@ -426,8 +440,10 @@ Item {
     }
   }
 
-  function run(id) {
-    if (id === "type-password") root.deliver("insert", "Password")
+  function run(action) {
+    var id = action.id
+    if (id === "attribute") root.deliver("insert", action.field)
+    else if (id === "type-password") root.deliver("insert", "Password")
     else if (id === "type-username") root.deliver("insert", "UserName")
     else if (id === "type-both") root.deliver("fill")
     else if (id === "type-totp") root.deliver("insert", "TOTP")
@@ -627,6 +643,10 @@ Item {
   // beside what it does.
   readonly property var footerHints: {
     if (!root.ready) return []
+    if (root.currentAction && root.currentAction.field)
+      return [{ name: "Enter",  what: "type it" },
+              { name: "Ctrl+C", what: "copy it" },
+              { name: "←",      what: "results" }]
     if (root.view === "actions")
       return [{ name: "Enter", what: "run" },
               { name: "←",     what: "results" },
@@ -689,10 +709,10 @@ Item {
   }
 
   Process {
-    id: totpProc
+    id: detailsProc
     clearEnvironment: true
     environment: root.ctlEnvironment
-    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.applyTotp(text) }
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.applyDetails(text) }
   }
 
   Process {
@@ -782,7 +802,7 @@ Item {
             if (event.modifiers & Qt.ControlModifier) root.deliver("fill")
             else if (event.modifiers & Qt.ShiftModifier) root.deliver("insert", "UserName")
             else if (event.modifiers & Qt.AltModifier) root.deliver("insert", "TOTP")
-            else if (root.view === "actions") root.run(root.actions[root.actionIndex].id)
+            else if (root.view === "actions") root.run(root.currentAction)
             else root.activate()
             event.accepted = true
           } else if (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab) {
@@ -801,7 +821,9 @@ Item {
             root.copyField("UserName")
             event.accepted = true
           } else if (event.key === Qt.Key_C && (event.modifiers & Qt.ControlModifier)) {
-            root.copyField("Password")
+            // The password, unless the cursor is on an additional attribute:
+            // those have no shortcut of their own, and the footer says so.
+            root.copyField(root.currentAction && root.currentAction.field || "Password")
             event.accepted = true
           } else if (event.key === Qt.Key_T && (event.modifiers & Qt.ControlModifier)) {
             root.copyField("TOTP")
@@ -1163,12 +1185,34 @@ Item {
             // The actions, for one entry. NO SECRET IS FETCHED OR DRAWN HERE,
             // and there is no reveal: that would need the value to cross into
             // QML, which is the one thing this plugin exists to avoid.
+            Flickable {
+              id: actionsView
+              anchors.fill: parent
+              visible: root.view === "actions"
+              contentHeight: actionsColumn.implicitHeight
+              clip: true
+              boundsBehavior: Flickable.StopAtBounds
+
+              // An entry with many attributes is taller than the card. The
+              // first action shows the heading above it, title included.
+              function follow() {
+                var item = actionRepeater.itemAt(root.actionIndex)
+                if (!item) return
+                var top = root.actionIndex === 0 ? 0 : item.y
+                if (top < contentY) contentY = top
+                else if (item.y + item.height > contentY + height)
+                  contentY = item.y + item.height - height
+              }
+
+              Connections {
+                target: root
+                function onActionIndexChanged() { actionsView.follow() }
+                function onViewChanged() { actionsView.contentY = 0 }
+              }
+
             Column {
               id: actionsColumn
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.top: parent.top
-              visible: root.view === "actions"
+              width: actionsView.width
               spacing: 0
 
               Text {
@@ -1201,6 +1245,7 @@ Item {
               }
 
               Repeater {
+                id: actionRepeater
                 model: root.actions
 
                 Column {
@@ -1279,11 +1324,13 @@ Item {
                     MouseArea {
                       anchors.fill: parent
                       enabled: modelData.on
-                      onClicked: root.run(modelData.id)
+                      onClicked: root.run(modelData)
                     }
                   }
                 }
               }
+            }
+
             }
 
             // Empty state, per plugins/clipboard/Clipboard.qml.

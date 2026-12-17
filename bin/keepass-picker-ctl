@@ -12,7 +12,7 @@
 #   keepass-picker-ctl insert <entry-path> [field] [expect-window]
 #   keepass-picker-ctl fill <entry-path> [expect-window]
 #   keepass-picker-ctl copy <entry-path> [field]
-#   keepass-picker-ctl has-totp <entry-path>
+#   keepass-picker-ctl details <entry-path>
 #   keepass-picker-ctl target
 #   keepass-picker-ctl lock
 #   keepass-picker-ctl configure          # pick the database
@@ -220,9 +220,9 @@ case "$cmd" in
     [[ $# -ge 1 ]] || die "usage: keepass-picker-ctl copy <entry-path> [field]"
     send "$(json_request cmd copy entry "$1" field "${2:-Password}")"
     ;;
-  has-totp)
-    [[ $# -ge 1 ]] || die "usage: keepass-picker-ctl has-totp <entry-path>"
-    send "$(json_request cmd has-totp entry "$1")"
+  details)
+    [[ $# -ge 1 ]] || die "usage: keepass-picker-ctl details <entry-path>"
+    send "$(json_request cmd details entry "$1")"
     ;;
   fill)
     # The whole sequence -- username, Tab, password -- in one action, guarded

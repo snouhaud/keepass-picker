@@ -22,7 +22,7 @@ from helpers import (BIN, HIJACKABLE, INJECTED_ENV, PROBE_ENTRIES,      # noqa: 
                      PROBE_PASSWORD, agent_pids, cleanup, copied_path, ctl,
                      desktop_log,
                      fake_pinentry, helper_env_path, hijack_log, hostile_env,
-                     hostile_path, make_vault, make_vault_at, plugin_bin,
+                     hostile_path, import_vault, make_vault, make_vault_at, plugin_bin,
                      plugin_ctl, plugin_tree, read_env_file, recording_insert,
                      sandbox, sandbox_env, stop_agent, write_config)
 
@@ -620,12 +620,82 @@ class Copying(AgentTestCase):
     def test_it_refuses_while_locked(self):
         self.ctl("lock")
         self.assertFalse(self.ctl("copy", "/Plain").get("ok"))
-        self.assertFalse(self.ctl("has-totp", "/Plain").get("ok"))
+        self.assertFalse(self.ctl("details", "/Plain").get("ok"))
         self.assertFalse(os.path.exists(copied_path(self.root)))
 
-    def test_has_totp_answers_yes_or_no_and_never_the_code(self):
-        reply = self.ctl("has-totp", "/Plain")
-        self.assertEqual(reply, {"ok": True, "entry": "/Plain", "totp": False})
+    def test_details_answers_yes_or_no_and_never_the_code(self):
+        reply = self.ctl("details", "/Plain")
+        self.assertEqual(reply, {"ok": True, "entry": "/Plain", "totp": False,
+                                 "attributes": []})
+
+
+class AdditionalAttributes(AgentTestCase):
+    """Listed by name, served by name, and only the ones that are listed."""
+
+    NAMES = ["Client ID", "Multi", "PIN", 'Quote"d é', "a: b"]
+    VALUES = ("C-42", "9876", "colon-value", "quoted-value", "l2-value",
+              "NOTE-SECRET", "JBSWY3DPEHPK3PXP", "PASSKEY-KEY")
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        os.unlink(os.path.join(cls.root, "probe.kdbx"))
+        import_vault(cls.root, {
+            "Title": "Bank", "UserName": "u", "Password": "bank-pass",
+            "URL": "https://bank.example",
+            # Reads exactly like the attributes below it, and like the line
+            # that the list of them starts after.
+            "Notes": "first\nUuid: {00000000-0000-0000-0000-000000000000}\n"
+                     "Recovery: NOTE-SECRET\nend",
+            "Client ID": "C-42", "PIN": "9876", "a: b": "colon-value",
+            'Quote"d é': "quoted-value", "Multi": "l1\nFake: l2-value",
+            "Empty": "",
+            "otp": "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&period=30&digits=6",
+            "KPEX_PASSKEY_PRIVATE_KEY_PEM": "PASSKEY-KEY"})
+
+    def setUp(self):
+        for path in (self.record, copied_path(self.root)):
+            if os.path.exists(path):
+                os.unlink(path)
+        self.unlocked()
+
+    def test_the_names_are_listed_and_no_value_is(self):
+        reply = self.ctl("details", "/Bank")
+        self.assertEqual(sorted(reply["attributes"]), sorted(self.NAMES))
+        self.assertTrue(reply["totp"])
+        for value in self.VALUES:
+            self.assertNotIn(value, json.dumps(reply))
+
+    def test_each_can_be_typed(self):
+        for name, value in (("PIN", "9876"), ("a: b", "colon-value"),
+                            ('Quote"d é', "quoted-value")):
+            with self.subTest(name=name):
+                self.assertTrue(self.ctl("insert", "/Bank", "attr:" + name)["ok"])
+                self.assertEqual(delivered(self.record)[-1], value)
+
+    def test_several_lines_are_copied_but_never_typed(self):
+        self.assertFalse(self.ctl("insert", "/Bank", "attr:Multi").get("ok"))
+        self.assertFalse(os.path.exists(self.record))
+        self.assertTrue(self.ctl("copy", "/Bank", "attr:Multi")["ok"])
+        with open(copied_path(self.root)) as fh:
+            self.assertEqual(fh.read(), "l1\nFake: l2-value")
+
+    def test_what_is_not_listed_is_refused(self):
+        for name in ("Notes", "notes", "otp", "OTP", "Password", "Uuid", "Recovery",
+                     "Fake", "Empty", "KPEX_PASSKEY_PRIVATE_KEY_PEM", "pin", "Nope", ""):
+            for cmd in ("insert", "copy"):
+                with self.subTest(cmd=cmd, name=name):
+                    self.assertFalse(self.ctl(cmd, "/Bank", "attr:" + name).get("ok"))
+        self.assertFalse(os.path.exists(self.record))
+        self.assertFalse(os.path.exists(copied_path(self.root)))
+
+    def test_they_can_be_turned_off(self):
+        write_config(self.root, custom_attributes=False)
+        try:
+            self.assertEqual(self.ctl("details", "/Bank")["attributes"], [])
+            self.assertFalse(self.ctl("insert", "/Bank", "attr:PIN").get("ok"))
+        finally:
+            write_config(self.root)
 
 
 class HasTotpWithACode(unittest.TestCase):
@@ -633,9 +703,12 @@ class HasTotpWithACode(unittest.TestCase):
         a = agent.Agent.__new__(agent.Agent)
         a.cfg = dict(agent.DEFAULTS)
         a.refresh_config = lambda: None
-        a.vault = type("V", (), {"unlocked": True, "totp": lambda self, e: "123456"})()
-        self.assertEqual(a.handle({"cmd": "has-totp", "entry": "/X"}),
-                         {"ok": True, "entry": "/X", "totp": True})
+        a.vault = type("V", (), {"unlocked": True, "totp": lambda self, e: "123456",
+                                "attributes": lambda self, e: []})()
+        a.attribute_cache = {}
+        self.assertEqual(a.handle({"cmd": "details", "entry": "/X"}),
+                         {"ok": True, "entry": "/X", "totp": True,
+                          "attributes": []})
 
 
 class NotesAreNotReachable(AgentTestCase):

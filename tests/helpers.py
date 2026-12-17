@@ -1,5 +1,6 @@
 """Shared fixtures. No test ever touches the real vault, agent or clipboard."""
 
+import base64
 import json
 import os
 import shutil
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from xml.sax.saxutils import escape
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(REPO, "bin")
@@ -55,6 +57,28 @@ def make_vault(root, password=PROBE_PASSWORD, entries=None, usernames=None):
     for title, value in entries.items():
         run_cli(["add", "-p", "-u", usernames.get(title, "u"), "--", path, title],
                 f"{password}\n{value}\n{value}\n")
+    return path
+
+
+def import_vault(root, strings, password=PROBE_PASSWORD):
+    """A vault with one entry holding exactly `strings`.
+
+    Through XML, because `add` cannot set an additional attribute.
+    """
+    def b64(n):
+        return base64.b64encode(n.to_bytes(16, "big")).decode()
+
+    fields = "".join(
+        f"<String><Key>{escape(k)}</Key><Value>{escape(v)}</Value></String>"
+        for k, v in strings.items())
+    xml = os.path.join(root, "import.xml")
+    with open(xml, "w") as fh:
+        fh.write('<?xml version="1.0" encoding="UTF-8"?><KeePassFile><Meta/>'
+                 f"<Root><Group><UUID>{b64(1)}</UUID><Name>Root</Name>"
+                 f"<Entry><UUID>{b64(2)}</UUID>{fields}</Entry></Group></Root></KeePassFile>")
+    path = os.path.join(root, "probe.kdbx")
+    run_cli(["import", "-p", xml, path], f"{password}\n{password}\n")
+    os.unlink(xml)
     return path
 
 

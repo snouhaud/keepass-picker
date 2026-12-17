@@ -58,6 +58,9 @@ DEFAULTS = {
     # the picker's UI ever asks for them. Widen it only if you mean to.
     # TOTP is a pseudo-field: it is fetched with `show -t`, never as an attribute.
     "allowed_fields": ["UserName", "Password", "TOTP"],
+    # The entry's additional attributes, offered by name. Never the notes, the
+    # TOTP seed or a passkey's key: see HIDDEN_ATTRIBUTE_RE.
+    "custom_attributes": True,
     # keepassxc-cli's search covers notes and cannot be told not to. This
     # cannot un-search them, but it drops the results, so nothing over the
     # socket ever confirms that a string appears in a note.
@@ -416,7 +419,41 @@ class Vault:
             info[key] = value.split("\n", 1)[0] + " ⏎…" if "\n" in value else value
         return info
 
-    def field(self, entry, name):
+    def attributes(self, entry):
+        """Names of the entry's additional attributes that hold something.
+
+        Names only leave this method. The cli has no command that lists names,
+        so they are read off `show --all`, whose output is ambiguous: a note or
+        a multi-line value containing "PIN: 1234" looks like an attribute. So a
+        name counts only once the cli has answered for it; whatever was merely
+        text in a note is unknown to it and is dropped, unseen by any caller.
+        """
+        out = self.run(f"show --all -- {kpquote(entry)}")
+        if any("Could not find entry with path" in ln for ln in out):
+            raise LockedError(f"no such entry: {entry}")
+        start = next((i + 1 for i, ln in enumerate(out)
+                      if re.fullmatch(r"Uuid: \{[0-9a-fA-F-]{36}\}", ln)), len(out))
+        names, tried = [], set()
+        for ln in out[start:start + 400]:
+            # A name may itself contain ": ", so each split is a candidate.
+            cuts = [m.start() for m in re.finditer(r":(?= |$)", ln)][:4]
+            for cut in cuts:
+                name = ln[:cut]
+                if name.casefold() in tried or not offerable(name):
+                    continue
+                tried.add(name.casefold())
+                if len(tried) > 100 or len(names) >= 40:
+                    return names
+                value = self.run(f"show -a {kpquote(name)} -- {kpquote(entry)}")
+                known = not any(v.startswith("ERROR:") for v in value)
+                if known and "".join(value):
+                    names.append(name)
+                del value
+                if known:
+                    break
+        return names
+
+    def field(self, entry, name, multiline=False):
         """Fetch one attribute. The only method that yields a secret."""
         out = self.run(f"show -a {kpquote(name)} -- {kpquote(entry)}")
         for ln in out:
@@ -425,7 +462,7 @@ class Vault:
             if ln.startswith(("Unknown command", "Unknown option", "ERROR:", "Usage:")):
                 raise LockedError("keepassxc-cli rejected the request")
         value = "\n".join(out).strip("\n")
-        if "\n" in value:
+        if "\n" in value and not multiline:
             # A line break pasted into a form submits it, and the pane could
             # only ever have shown the first line. Refuse rather than diverge.
             raise LockedError(f"{name} spans several lines; refusing to type it")
@@ -448,6 +485,26 @@ class Vault:
 # (an error message, an empty line) must never be pasted as if it were a code.
 TOTP_RE = re.compile(r"[0-9]{6,8}|[23456789BCDFGHJKMNPQRTVWXY]{5}")
 
+
+# Attributes KeePassXC and its relatives keep for themselves. The TOTP seed and
+# a passkey's private key are worth more than any code or password they yield,
+# and nobody types them; the rest is bookkeeping. The cli matches names without
+# regard to case, so this does too.
+HIDDEN_ATTRIBUTE_RE = re.compile(
+    r"title|username|password|url|notes|uuid|tags"
+    r"|otp|totp (seed|settings)|(time|hmac)otp-.*"
+    r"|kpex_.*|kph: .*|kp2a_.*|_.*"
+    r"|keepasshttp settings|keepassxc-browser settings", re.IGNORECASE)
+
+
+def offerable(name):
+    return (0 < len(name) <= 100 and name.isprintable() and name == name.strip()
+            and not HIDDEN_ATTRIBUTE_RE.fullmatch(name))
+
+
+# How a request names an additional attribute, so one called "Notes " or
+# "TOTP" can never be confused with a field of the entry itself.
+ATTRIBUTE_PREFIX = "attr:"
 
 INJECTION_RE = re.compile(r"[\r\n\x00]")
 
@@ -1072,6 +1129,7 @@ class Agent:
         self.config_stamp = None
         self.entry_index = None          # paths only, rebuilt on each unlock
         self.meta_cache = {}             # path -> username/url, for display
+        self.attribute_cache = {}        # path -> names of additional attributes
         self.usage = self.load_usage()
         self.published = None
         try:
@@ -1172,9 +1230,10 @@ class Agent:
                         "error": f"{name} is not a field this agent will copy"}
             return self.copy(entry, name)
 
-        if cmd == "has-totp":
-            # Whether, never what: the code is computed and dropped here, so
-            # the picker can dim an action that would only fail.
+        if cmd == "details":
+            # What the entry has, never what it holds: whether there is a TOTP
+            # code (computed and dropped here) and the names of its additional
+            # attributes, so the picker can list what will work.
             self.require_unlocked()
             entry = str(request.get("entry", ""))
             has = False
@@ -1183,7 +1242,13 @@ class Agent:
                     has = bool(self.vault.totp(entry))
                 except LockedError:
                     self.require_unlocked()
-            return {"ok": True, "entry": entry, "totp": has}
+            names = []
+            if entry and self.cfg.get("custom_attributes", True):
+                try:
+                    names = self.attribute_names(entry)
+                except LockedError:
+                    self.require_unlocked()
+            return {"ok": True, "entry": entry, "totp": has, "attributes": names}
 
         if cmd == "fill":
             self.require_unlocked()
@@ -1253,7 +1318,15 @@ class Agent:
             total -= len(dropped)
         return rows, total
 
+    def attribute_names(self, entry):
+        if entry not in self.attribute_cache:
+            self.attribute_cache[entry] = self.vault.attributes(entry)
+        return self.attribute_cache[entry]
+
     def field_allowed(self, name):
+        if str(name).startswith(ATTRIBUTE_PREFIX):
+            # Whether this entry has it is settled in fetch().
+            return bool(self.cfg.get("custom_attributes", True))
         allowed = self.cfg.get("allowed_fields") or ["UserName", "Password"]
         return any(str(name).lower() == str(a).lower() for a in allowed)
 
@@ -1311,8 +1384,15 @@ class Agent:
             self.record_use(entry)
         return {"ok": True}
 
-    def fetch(self, entry, name):
-        if name.lower() == "totp":
+    def fetch(self, entry, name, multiline=False):
+        if name.startswith(ATTRIBUTE_PREFIX):
+            name = name[len(ATTRIBUTE_PREFIX):]
+            # The listed names are the only ones served. Asking the cli
+            # directly would answer for the notes and the TOTP seed as well.
+            if name not in self.attribute_names(entry):
+                raise LockedError("that entry has no such attribute")
+            secret = self.vault.field(entry, name, multiline)
+        elif name.lower() == "totp":
             secret = self.vault.totp(entry)
         else:
             secret = self.vault.field(entry, name)
@@ -1325,9 +1405,11 @@ class Agent:
         The picker has closed by the time this answers, so the outcome is a
         notification. It names the field, never the entry or the value.
         """
-        label = COPY_LABELS.get(name.lower(), name)
+        label = COPY_LABELS.get(name.lower(), name.removeprefix(ATTRIBUTE_PREFIX))
         try:
-            secret = self.fetch(entry, name)
+            # Several lines are fine here: you choose where they go.
+            secret = self.fetch(entry, name,
+                                multiline=name.startswith(ATTRIBUTE_PREFIX))
         except LockedError as exc:
             notify("KeePass Picker", f"{label} not copied: "
                    + ("the vault is locked." if not self.vault.unlocked
@@ -1348,6 +1430,7 @@ class Agent:
 
     def build_index(self):
         self.meta_cache = {}
+        self.attribute_cache = {}
         try:
             self.entry_index = self.vault.index()
             log(f"indexed {len(self.entry_index)} entries")

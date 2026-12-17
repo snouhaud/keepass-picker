@@ -707,13 +707,17 @@ class OverlayKeepsSecretsOut(unittest.TestCase):
         ids = re.findall(r'\{ id: "([a-z-]+)"', self.src)
         self.assertEqual(ids, ["type-password", "type-username", "type-both",
                                "type-totp", "copy-username", "copy-password",
-                               "copy-totp", "open-url", "open-copy"])
+                               "copy-totp", "open-url", "open-copy",
+                               "attribute"])
+        # An attribute is its name. There is nothing else to bind to.
+        self.assertIn("root.attributeNames = (reply.attributes || []).map(String)",
+                      self.src)
         # A copy is asked of the agent; nothing comes back to be shown.
         copy = self.src[self.src.index("function copyField("):]
         copy = copy[:copy.index("function shortUrl(")]
         self.assertIn("execDetached", copy)
         # Of a TOTP, only whether there is one.
-        totp = self.src[self.src.index("function applyTotp("):]
+        totp = self.src[self.src.index("function applyDetails("):]
         totp = totp[:totp.index("function selectAction(")]
         self.assertIn('reply.totp ? "yes" : "no"', totp)
 
@@ -867,9 +871,11 @@ class OverlayKeepsSecretsOut(unittest.TestCase):
         # each again. What an entry lacks is dimmed and skipped, not removed.
         block = self.src[self.src.index("readonly property var actions:"):]
         block = block[:block.index("function showActions(")]
-        self.assertEqual(block.count("{ id:"), 9)
-        self.assertEqual(len(re.findall(r"\bon: (?:true|user|totp|url) \}", block)), 9)
+        self.assertEqual(block.count("{ id:"), 10)
+        self.assertEqual(len(re.findall(r"\bon: (?:true|user|totp|url) \}", block)), 10)
         self.assertNotIn("push(", block)
+        # The ones that arrive late go last, where they move nothing.
+        self.assertIn("return list.concat(root.attributeNames", block)
 
     def test_the_accent_marks_the_selection_and_not_the_row(self):
         # Color.menu.selectedBackground is the accent in most Omarchy themes.
@@ -961,12 +967,12 @@ class OverlayKeepsSecretsOut(unittest.TestCase):
 
     def test_every_glyph_it_draws_was_checked_against_the_font(self):
         # An absent glyph renders as a blank box and nothing warns you. These
-        # eight were each confirmed present in JetBrainsMonoNerdFont-Regular.
+        # nine were each confirmed present in JetBrainsMonoNerdFont-Regular.
         # chr(), not \u escapes: these are five-digit codepoints and \u takes
         # four, so "\uf0306" is the wrong character followed by a "6".
         checked = {chr(cp) for cp in (0xF0306, 0xF059F, 0xF0004,
                                       0xF082E, 0xF0349, 0xF033F,
-                                      0xF030C, 0xF051B)}
+                                      0xF030C, 0xF051B, 0xF04F9)}
         drawn = {ch for ch in self.src if 0xF0000 <= ord(ch) <= 0xFFFFF}
         self.assertTrue(drawn <= checked,
                         f"unverified glyphs drawn: {[hex(ord(c)) for c in drawn - checked]}")
