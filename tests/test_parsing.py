@@ -193,6 +193,24 @@ class FillSequences(unittest.TestCase):
                          [("field", "UserName"), ("key", "Tab"),
                           ("field", "Password")])
 
+    def test_totp_is_a_field_token(self):
+        self.assertEqual(ka.parse_sequence("{PASSWORD}{TAB}{TOTP}")[-1], ("field", "TOTP"))
+
+    def test_totp_codes_are_validated_before_they_can_be_pasted(self):
+        class Stub(ka.Vault):
+            def __init__(self, out):
+                self.out = out
+            def run(self, command):
+                self.command = command
+                return self.out
+        for good in ("123456", "12345678", "7K2QX"):
+            self.assertEqual(Stub([good]).totp("/e"), good)
+        for bad in ([], [""], ["ERROR: no TOTP"], ["12345"], ["123456", "789012"],
+                    ["Entry with path /e has no TOTP set up"]):
+            with self.subTest(out=bad), self.assertRaises(ka.LockedError):
+                Stub(bad).totp("/e")
+        self.assertEqual(Stub(["123456"]).totp("/a b").__class__, str)
+
     def test_enter_is_supported(self):
         self.assertEqual(ka.parse_sequence("{PASSWORD}{ENTER}")[-1], ("key", "Return"))
 
@@ -638,8 +656,8 @@ class OverlayKeepsSecretsOut(unittest.TestCase):
                          "fillIsSafe", "terminal", "No fill"):
             with self.subTest(token=banished):
                 self.assertNotIn(banished, footer)
-        # One return, so there is nothing to branch on.
-        self.assertEqual(footer.count("return "), 2)   # the empty case, and the line
+        # It follows the view you are in, which you chose; never the window.
+        self.assertNotIn("target", footer)
 
     def test_the_window_never_steers_what_a_key_does(self):
         # The address survives, because the focus guard needs it. The title
@@ -676,26 +694,68 @@ class OverlayKeepsSecretsOut(unittest.TestCase):
             with self.subTest(region=where):
                 self.assertNotIn("targetTitle", body)
 
-    def test_the_pane_shows_no_secret_and_offers_no_reveal(self):
-        # The pane exists to confirm an entry, not to display it. A reveal
-        # would need the password to cross into QML, which is the boundary the
-        # whole plugin is built around.
-        self.assertIn("detailPane", self.src)
+    def test_the_actions_show_no_secret_and_offer_no_reveal(self):
+        # The actions name what can be typed or copied; they never show it. A
+        # reveal would need the password to cross into QML, which is the
+        # boundary the whole plugin is built around.
+        self.assertIn("id: actionsColumn", self.src)
+        # The settings name the search_notes key, which drops note-only hits;
+        # nothing there reads a note. Everywhere else the word is banished.
+        rows = self.src.index("readonly property var settingsRows")
+        rest = self.src[:rows] + self.src[self.src.index("readonly property var currentSetting"):]
         for banished in ("reveal", "Notes", "notes"):
             with self.subTest(token=banished):
-                self.assertNotIn(banished, self.src)
+                self.assertNotIn(banished, rest)
         # Ctrl+R specifically, and not Qt.Key_Return, which starts the same.
         self.assertNotRegex(self.src, r"Qt\.Key_R\b")
-        # And no PASSWORD row among the labels it prints. A masked value would
-        # either state a length we never measured or claim a field we never
-        # checked; the footer already says what Enter will type.
-        # The pane prints exactly these, in this order. PASSWORD is absent
-        # because a mask would state a length nobody measured; FOLDER because
-        # the group is already the tail of the path in the list.
-        labels = re.findall(r'label: "([A-Z][A-Z ]*)"', self.src)
-        self.assertEqual(labels,
-                         ["TITLE", "WILL TYPE INTO", "USERNAME", "URL",
-                          "LAST USED"])
+        ids = re.findall(r'\{ id: "([a-z-]+)"', self.src)
+        self.assertEqual(ids, ["type-password", "type-username", "type-both",
+                               "type-totp", "copy-username", "copy-password",
+                               "copy-totp", "open-url", "open-copy",
+                               "attribute"])
+        # An attribute is its name. There is nothing else to bind to.
+        self.assertIn("root.attributeNames = (reply.attributes || []).map(String)",
+                      self.src)
+        # A copy is asked of the agent; nothing comes back to be shown.
+        copy = self.src[self.src.index("function copyField("):]
+        copy = copy[:copy.index("function shortUrl(")]
+        self.assertIn("execDetached", copy)
+        # Of a TOTP, only whether there is one.
+        totp = self.src[self.src.index("function applyDetails("):]
+        totp = totp[:totp.index("function selectAction(")]
+        self.assertIn('reply.totp ? "yes" : "no"', totp)
+
+    def test_an_action_keeps_the_entry_it_was_opened_for(self):
+        # A search reply that lands after the actions open moves the cursor.
+        # What is typed or copied must not move with it.
+        self.assertIn('root.view === "actions" ? root.actionRow : root.currentRow', self.src)
+        for start, end in (("function deliver(", "function unlock("),
+                           ("function copyField(", "function shortUrl("),
+                           ("function openUrl(", "function copyField(")):
+            body = self.src[self.src.index(start):]
+            body = body[:body.index(end)]
+            with self.subTest(function=start):
+                self.assertIn("root.subject", body)
+                self.assertNotIn("selectedIndex", body)
+
+    def test_the_remembered_context_is_bounded_and_holds_no_secret(self):
+        keep = self.src[self.src.index("function remember()"):]
+        keep = keep[:keep.index("function forget()")]
+        self.assertEqual(re.findall(r"(\w+):", keep),
+                         ["at", "filter", "entryPath", "view", "action", "totp", "attributes"])
+        self.assertIn("age < root.rememberFor * 1000", self.src)
+        # Gone with the vault, on both replies that can say it is locked, and
+        # on both keys that mean "done".
+        for start, end in (("function applyStatus(", "function applyTarget("),
+                           ("function applyResults(", "resultModel.append"),
+                           ("event.key === Qt.Key_Escape", "Qt.Key_Down"),
+                           ("event.key === Qt.Key_L ", "Qt.Key_Backspace")):
+            body = self.src[self.src.index(start):]
+            with self.subTest(where=start):
+                self.assertIn("root.forget()", body[:body.index(end)])
+
+    def test_a_late_totp_answer_about_another_entry_is_ignored(self):
+        self.assertIn("reply.entry !== root.actionRow.entryPath", self.src)
 
     def test_the_ring_is_the_accent_even_when_the_theme_names_a_border(self):
         # Border.surfaceSpec's third argument is a FALLBACK, used only when the
@@ -704,7 +764,7 @@ class OverlayKeepsSecretsOut(unittest.TestCase):
         # nothing and the ring came out grey. The colour has to be asserted.
         spec = self.src[self.src.index("property var borderSpec"):]
         spec = spec[:spec.index("readonly property color selectedBackground")]
-        self.assertIn("color: Color.accent", spec)
+        self.assertIn("color: Commons.Color.accent", spec)
 
     def test_the_card_is_a_step_off_the_desktop(self):
         # The theme sets menu.background to the same value as the desktop
@@ -712,7 +772,7 @@ class OverlayKeepsSecretsOut(unittest.TestCase):
         # toward the ink, which lifts a dark theme and settles a light one.
         body = self.src[self.src.index("property color background:"):]
         body = body[:body.index("property color scrim")]
-        self.assertIn("Qt.tint(Color.menu.background", body)
+        self.assertIn("Qt.tint(Commons.Color.menu.background", body)
 
     def test_the_target_is_captured_before_the_surface_exists(self):
         # It decides where a password lands. Asking after the layer surface is
@@ -797,12 +857,12 @@ class OverlayKeepsSecretsOut(unittest.TestCase):
         self.assertIn("topBlock.height", chrome)
         self.assertIn("bottomBlock.height", chrome)
         area = self.src[self.src.index("id: resultsArea"):]
-        area = area[:area.index("readonly property bool paneVisible")]
+        area = area[:area.index("id: resultList")]
         self.assertNotIn("parent.height -", area)
 
-    def test_ten_rows_are_shown_and_the_card_can_hold_them(self):
-        # Seven made a 2:1 strip. Ten sits near 5:3 and is still one glance.
-        self.assertIn("readonly property int visibleRows: 10", self.src)
+    def test_eight_rows_are_shown_and_the_card_can_hold_them(self):
+        # About as tall as the actions, so moving between them barely resizes.
+        self.assertIn("readonly property int visibleRows: 8", self.src)
         self.assertIn("Math.min(resultModel.count, root.visibleRows)", self.src)
         # The height cap must leave room for them, or the last rows are cut.
         cap = re.search(r"cardHeight: Math\.min\(\s*Style\.space\((\d+)\)", self.src)
@@ -826,18 +886,16 @@ class OverlayKeepsSecretsOut(unittest.TestCase):
         self.assertIn("Math.floor(parent.height / root.rowHeight)", view)
         self.assertIn("spacing: 0", view)
 
-    def test_the_pane_keeps_its_shape_as_the_selection_moves(self):
-        # A field that vanishes moves every label below it, and the eye has to
-        # find each one again on every keystroke.
-        block = self.src[self.src.index("readonly property var paneCredential"):]
-        block = block[:block.index("readonly property string targetLabel")
-                      if "readonly property string targetLabel" in block
-                      else block.index("function ")]
-        for label in ("USERNAME", "URL", "LAST USED"):
-            self.assertIn(label, block)
-        self.assertNotIn("if (r.url)", block)
-        # The action row stays too, dimmed rather than removed.
-        self.assertIn("paneAction.armed", self.src)
+    def test_the_actions_keep_their_places(self):
+        # One that vanishes moves every row below it, and the eye has to find
+        # each again. What an entry lacks is dimmed and skipped, not removed.
+        block = self.src[self.src.index("readonly property var actions:"):]
+        block = block[:block.index("function showActions(")]
+        self.assertEqual(block.count("{ id:"), 10)
+        self.assertEqual(len(re.findall(r"\bon: (?:true|user|totp|url) \}", block)), 10)
+        self.assertNotIn("push(", block)
+        # The ones that arrive late go last, where they move nothing.
+        self.assertIn("return list.concat(root.attributeNames", block)
 
     def test_the_accent_marks_the_selection_and_not_the_row(self):
         # Color.menu.selectedBackground is the accent in most Omarchy themes.
@@ -876,14 +934,20 @@ class OverlayKeepsSecretsOut(unittest.TestCase):
     def test_opening_a_url_refuses_every_scheme_but_http(self):
         # The URL comes out of the vault, and xdg-open will hand a file:// or a
         # custom scheme to whatever claims it.
-        body = self.src[self.src.index("function openUrl()"):]
-        body = body[:body.index("function shortUrl(")]
-        self.assertIn("https?", body)
+        allow = self.src[self.src.index("function webUrl("):]
+        allow = allow[:allow.index("function openUrl(")]
+        self.assertIn("https?", allow)
+        self.assertIn('return ""', allow)
+        body = self.src[self.src.index("function openUrl("):]
+        body = body[:body.index("function copyField(")]
+        self.assertIn("root.webUrl(row.url)", body)
         self.assertIn("xdg-open", body)
-        self.assertIn("return", body)
+        # Refused before anything happens, the copy included.
+        self.assertLess(body.index("if (!url) return"), body.index("execDetached"))
 
     def test_enter_delivers_and_the_modifier_picks_the_field(self):
-        keys = self.src[self.src.index("Qt.Key_Return"):]
+        keys = self.src[self.src.index("Keys.onPressed"):]
+        keys = keys[keys.index("Qt.Key_Return"):]
         keys = keys[:keys.index("Qt.Key_Tab")]
         self.assertIn('ControlModifier) root.deliver("fill")', keys)
         self.assertIn('ShiftModifier) root.deliver("insert", "UserName")', keys)
@@ -896,9 +960,10 @@ class OverlayKeepsSecretsOut(unittest.TestCase):
         self.assertNotIn("fillIsSafe", act)
 
     def test_tab_moves_the_selection_rather_than_pasting(self):
-        tab = self.src[self.src.index("Qt.Key_Tab"):]
+        tab = self.src[self.src.index("Keys.onPressed"):]
+        tab = tab[tab.index("Qt.Key_Tab"):]
         tab = tab[:tab.index("Qt.Key_L")]
-        self.assertIn("root.select(", tab)
+        self.assertIn("root.move(", tab)
         self.assertNotIn("deliver", tab)
 
     def test_the_footer_is_separated_from_the_results(self):
@@ -909,12 +974,12 @@ class OverlayKeepsSecretsOut(unittest.TestCase):
 
     def test_key_names_are_visually_distinct_from_prose(self):
         # The accent is what separates a key name from the words around it,
-        # in the footer strip and in the pane's action row alike.
+        # in the footer strip.
         self.assertIn("keyColor", self.src)          # the matched substring
         self.assertIn("Text.StyledText", self.src)   # the title
         footer = self.src[self.src.index("id: footer"):]
         footer = footer[:footer.index("modelData.what")]
-        self.assertIn("color: Color.accent", footer)
+        self.assertIn("color: Commons.Color.accent", footer)
 
     def test_the_card_sizes_to_its_content(self):
         # A fixed card left seven results floating in empty space.
@@ -924,11 +989,16 @@ class OverlayKeepsSecretsOut(unittest.TestCase):
 
     def test_every_glyph_it_draws_was_checked_against_the_font(self):
         # An absent glyph renders as a blank box and nothing warns you. These
-        # six were each confirmed present in JetBrainsMonoNerdFont-Regular.
+        # were each confirmed present in JetBrainsMonoNerdFont-Regular (the
+        # last nine, for the settings view, with fc-list :charset=...).
         # chr(), not \u escapes: these are five-digit codepoints and \u takes
         # four, so "\uf0306" is the wrong character followed by a "6".
         checked = {chr(cp) for cp in (0xF0306, 0xF059F, 0xF0004,
-                                      0xF082E, 0xF0349, 0xF033F)}
+                                      0xF082E, 0xF0349, 0xF033F,
+                                      0xF030C, 0xF051B, 0xF04F9,
+                                      0xF0128, 0xF014C, 0xF01BC, 0xF0311,
+                                      0xF033E, 0xF0450, 0xF0493, 0xF04BA,
+                                      0xF051F)}
         drawn = {ch for ch in self.src if 0xF0000 <= ord(ch) <= 0xFFFFF}
         self.assertTrue(drawn <= checked,
                         f"unverified glyphs drawn: {[hex(ord(c)) for c in drawn - checked]}")
@@ -936,6 +1006,94 @@ class OverlayKeepsSecretsOut(unittest.TestCase):
     def test_the_captured_window_travels_with_the_request(self):
         self.assertIn("targetAddress", self.src)
         self.assertIn('"fill"', self.src)
+
+
+class SettingsAreValidatedByTheAgent(unittest.TestCase):
+    """The settings view can only ask; the agent decides what is stored."""
+
+    def test_only_the_listed_keys_can_be_changed(self):
+        # The database has its own picker; the rest widen what the agent will
+        # read or run, and stay a deliberate edit of the file.
+        for key in ("database", "allowed_fields", "pinentry", "pinentry_icon_theme",
+                    "search_paths", "mask_character", "nonsense"):
+            with self.subTest(key=key):
+                with self.assertRaises(ka.SettingError):
+                    ka.parse_setting(key, "x")
+        self.assertNotIn("allowed_fields", ka.SETTINGS)
+
+    def test_every_listed_key_has_a_default(self):
+        for key in ka.SETTINGS:
+            self.assertIn(key, ka.DEFAULTS)
+
+    def test_numbers_out_of_range_are_refused_not_clamped(self):
+        self.assertEqual(ka.parse_setting("clipboard_clear", "30"), 30)
+        self.assertIsInstance(ka.parse_setting("clipboard_clear", "30"), int)
+        for bad in ("0", "121", "nan", "inf", "-1", "2.5", "", "twenty"):
+            with self.subTest(value=bad):
+                with self.assertRaises(ka.SettingError):
+                    ka.parse_setting("clipboard_clear", bad)
+        self.assertEqual(ka.parse_setting("pre_type_delay", "0.25"), 0.25)
+        with self.assertRaises(ka.SettingError):
+            ka.parse_setting("pre_type_delay", "2.01")
+
+    def test_switches_take_only_on_and_off(self):
+        self.assertIs(ka.parse_setting("frecency", "false"), False)
+        self.assertIs(ka.parse_setting("search_notes", "true"), True)
+        with self.assertRaises(ka.SettingError):
+            ka.parse_setting("frecency", "maybe")
+
+    def test_the_paste_key_is_a_key_and_its_modifiers(self):
+        for good in ("shift+Insert", "ctrl+v", "ctrl+shift+v", "F5"):
+            self.assertEqual(ka.parse_setting("paste_key", good), good)
+        for bad in ("", "ctrl+", "hyper+v", "ctrl+$(id)", "ctrl+v;id", "a b",
+                    "ctrl+" * 20 + "v"):
+            with self.subTest(value=bad):
+                with self.assertRaises(ka.SettingError):
+                    ka.parse_setting("paste_key", bad)
+
+    def test_a_fill_sequence_must_parse(self):
+        good = "{USERNAME}{TAB}{PASSWORD}{ENTER}"
+        self.assertEqual(ka.parse_setting("fill_sequence", good), good)
+        for bad in ("", "{USERNAME}x", "{NOTES}", "{PASSWORD"):
+            with self.subTest(value=bad):
+                with self.assertRaises(ka.SettingError):
+                    ka.parse_setting("fill_sequence", bad)
+
+
+class TheSettingsViewOnlyAsks(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(REPO, "Overlay.qml")) as fh:
+            cls.src = fh.read()
+        start = cls.src.index("// -- settings")
+        cls.view = cls.src[start:cls.src.index("function open(payloadJson)")]
+
+    def test_changes_go_through_the_agent(self):
+        self.assertIn('[root.ctlPath, "set", key, String(value)]', self.view)
+        self.assertIn('[root.ctlPath, "settings"]', self.src)
+        # QML never writes the file itself.
+        for token in ("config.json", "FileView", "setText", "writeAdapter"):
+            with self.subTest(token=token):
+                self.assertNotIn(token, self.view)
+
+    def test_it_offers_no_key_the_agent_would_refuse(self):
+        keys = set(re.findall(r'\{ key: "([a-z_]+)"', self.view))
+        self.assertEqual(keys - {"database"}, set(ka.SETTINGS))
+
+    def test_it_never_fetches_a_field(self):
+        for token in ('"insert"', '"copy"', '"fill"', '"details"', "deliver("):
+            with self.subTest(token=token):
+                self.assertNotIn(token, self.view)
+
+    def test_a_locked_vault_is_not_unlocked_to_show_the_settings(self):
+        status = self.src[self.src.index("function applyStatus("):]
+        status = status[:status.index("function applyTarget(")]
+        self.assertIn('root.view !== "settings"', status)
+
+    def test_the_bar_icon_s_right_click_opens_them(self):
+        with open(os.path.join(REPO, "BarWidget.qml")) as fh:
+            bar = fh.read()
+        self.assertIn("Qt.RightButton ? '{\"view\":\"settings\"}'", bar)
 
 
 if __name__ == "__main__":

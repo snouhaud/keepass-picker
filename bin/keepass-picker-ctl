@@ -11,9 +11,13 @@
 #   keepass-picker-ctl search <term>
 #   keepass-picker-ctl insert <entry-path> [field] [expect-window]
 #   keepass-picker-ctl fill <entry-path> [expect-window]
+#   keepass-picker-ctl copy <entry-path> [field]
+#   keepass-picker-ctl details <entry-path>
 #   keepass-picker-ctl target
 #   keepass-picker-ctl lock
 #   keepass-picker-ctl configure          # pick the database
+#   keepass-picker-ctl settings           # what the settings view shows
+#   keepass-picker-ctl set <key> <value>  # change one of them
 #   keepass-picker-ctl preflight
 
 set -uo pipefail
@@ -204,6 +208,12 @@ case "$cmd" in
   lock)      send '{"cmd":"lock"}' ;;
   reload)    send '{"cmd":"reload"}' ;;
   target)    send '{"cmd":"target"}' ;;
+  settings)  send '{"cmd":"settings"}' ;;
+  set)
+    # The agent validates and writes; this only carries the request.
+    [[ $# -eq 2 ]] || die "usage: keepass-picker-ctl set <key> <value>"
+    send "$(json_request cmd set key "$1" value "$2")"
+    ;;
   search)
     # search <term> [window-json]. The window is context for ranking, not a
     # filter -- a filter that guesses wrong hides the entry you want.
@@ -212,6 +222,15 @@ case "$cmd" in
   insert)
     [[ $# -ge 1 ]] || die "usage: keepass-picker-ctl insert <entry-path> [field] [expect-window-address]"
     send "$(json_request cmd insert entry "$1" field "${2:-Password}" expect_window "${3:-}")" 60
+    ;;
+  copy)
+    # Onto the clipboard, for a bounded time. No window is involved.
+    [[ $# -ge 1 ]] || die "usage: keepass-picker-ctl copy <entry-path> [field]"
+    send "$(json_request cmd copy entry "$1" field "${2:-Password}")"
+    ;;
+  details)
+    [[ $# -ge 1 ]] || die "usage: keepass-picker-ctl details <entry-path>"
+    send "$(json_request cmd details entry "$1")"
     ;;
   fill)
     # The whole sequence -- username, Tab, password -- in one action, guarded

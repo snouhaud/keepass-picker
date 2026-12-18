@@ -56,7 +56,11 @@ DEFAULTS = {
     # Fields a caller may have fetched and typed. Notes are deliberately NOT
     # here: they hold PINs, PUKs, API keys and recovery codes, and nothing in
     # the picker's UI ever asks for them. Widen it only if you mean to.
-    "allowed_fields": ["UserName", "Password"],
+    # TOTP is a pseudo-field: it is fetched with `show -t`, never as an attribute.
+    "allowed_fields": ["UserName", "Password", "TOTP"],
+    # The entry's additional attributes, offered by name. Never the notes, the
+    # TOTP seed or a passkey's key: see HIDDEN_ATTRIBUTE_RE.
+    "custom_attributes": True,
     # keepassxc-cli's search covers notes and cannot be told not to. This
     # cannot un-search them, but it drops the results, so nothing over the
     # socket ever confirms that a string appears in a note.
@@ -64,6 +68,8 @@ DEFAULTS = {
     "frecency": True,         # remember what you use, to order what you see
     "fill_sequence": "{USERNAME}{TAB}{PASSWORD}",
     "fill_step_delay": 0.12,
+    "clipboard_clear": 20,    # seconds a copied field stays on the clipboard
+    "remember_for": 120,      # seconds the picker reopens where you left it
     "pinentry": "",           # blank picks the best available; see ask_password
     "pinentry_icon_theme": "",   # blank prefers a monochrome set over the theme's
     "mask_character": "\u00b7",  # what stands in for each typed character
@@ -108,6 +114,9 @@ def validate_config(cfg):
     number("pre_type_delay", 0.0, MAX_DELAY)
     number("fill_step_delay", 0.0, MAX_DELAY)
     number("idle_timeout", 0.0, 86400.0 * 7)
+    # Never 0 ("keep it"): a copied secret always has an end.
+    number("clipboard_clear", 1.0, 120.0)
+    number("remember_for", 0.0, 3600.0)
     number("max_results", 1, 1000)
     cfg["max_results"] = int(cfg["max_results"])
     for key in ("database", "paste_key", "fill_sequence", "pinentry",
@@ -117,6 +126,116 @@ def validate_config(cfg):
     if not isinstance(cfg.get("allowed_fields"), list):
         cfg["allowed_fields"] = list(DEFAULTS["allowed_fields"])
     return cfg
+
+
+# What the picker's settings view may change, and nothing else. The database
+# has its own command (`configure`, through Omarchy's file picker), and the
+# keys that widen what the agent will read or run -- allowed_fields, pinentry,
+# search_paths -- stay in the file, where changing them is a deliberate act.
+#
+# A value out of range is REFUSED here, not clamped as load_config does: a
+# person who asked for 500 seconds should be told, not handed the default.
+PASTE_MODIFIERS = {"shift", "ctrl", "alt", "altgr", "logo", "win", "capslock"}
+PASTE_KEY_RE = re.compile(r"[A-Za-z0-9_]{1,24}")
+
+SETTINGS = {
+    "idle_timeout":      {"kind": "int",   "min": 0,   "max": 86400 * 7},
+    "clipboard_clear":   {"kind": "int",   "min": 1,   "max": 120},
+    "remember_for":      {"kind": "int",   "min": 0,   "max": 3600},
+    "max_results":       {"kind": "int",   "min": 1,   "max": 1000},
+    "pre_type_delay":    {"kind": "float", "min": 0.0, "max": MAX_DELAY},
+    "fill_step_delay":   {"kind": "float", "min": 0.0, "max": MAX_DELAY},
+    "frecency":          {"kind": "bool"},
+    "custom_attributes": {"kind": "bool"},
+    "search_notes":      {"kind": "bool"},
+    "paste_key":         {"kind": "paste_key"},
+    "fill_sequence":     {"kind": "sequence"},
+}
+
+
+class SettingError(ValueError):
+    """A value the settings view may not store."""
+
+
+def check_paste_key(text):
+    parts = text.split("+")
+    if len(text) > 64 or not PASTE_KEY_RE.fullmatch(parts[-1]):
+        raise SettingError(f"not a key: {text!r}")
+    for mod in parts[:-1]:
+        if mod.lower() not in PASTE_MODIFIERS:
+            raise SettingError(f"not a modifier: {mod!r}")
+    return text
+
+
+def parse_setting(key, raw):
+    """The value `raw` (a string, as ctl sends it, or JSON) means for `key`."""
+    spec = SETTINGS.get(key)
+    if spec is None:
+        raise SettingError(f"{key} cannot be changed from the picker")
+    kind = spec["kind"]
+    if kind == "bool":
+        if isinstance(raw, bool):
+            return raw
+        if str(raw).lower() in ("true", "1", "yes", "on"):
+            return True
+        if str(raw).lower() in ("false", "0", "no", "off"):
+            return False
+        raise SettingError(f"{key} is on or off, not {raw!r}")
+    if kind in ("int", "float"):
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            raise SettingError(f"{key} must be a number") from None
+        if value != value or not spec["min"] <= value <= spec["max"]:
+            raise SettingError(f"{key} must be between {spec['min']:g} and {spec['max']:g}")
+        if kind == "int":
+            if value != int(value):
+                raise SettingError(f"{key} must be a whole number")
+            return int(value)
+        return round(value, 3)
+    text = str(raw)
+    if kind == "paste_key":
+        return check_paste_key(text)
+    try:
+        parse_sequence(text)
+    except LockedError as exc:
+        raise SettingError(str(exc)) from None
+    return text
+
+
+def settings_view(cfg):
+    """What the settings view shows: values, defaults and bounds. No secret is
+    or could be among them -- the database is a path."""
+    return {
+        "ok": True,
+        "database": cfg.get("database", ""),
+        "values": {k: cfg.get(k, DEFAULTS[k]) for k in SETTINGS},
+        "defaults": {k: DEFAULTS[k] for k in SETTINGS},
+        "bounds": {k: [s["min"], s["max"]] for k, s in SETTINGS.items() if "min" in s},
+    }
+
+
+def store_setting(key, value):
+    """Write one key into config.json, keeping every other key as it is.
+
+    The FILE is read, not the validated config: a value load_config replaced
+    with its default must not be written back as if it had been chosen. A file
+    that does not parse is left alone -- overwriting it would throw away
+    whatever its owner was in the middle of writing.
+    """
+    path = config_path()
+    try:
+        with open(path) as fh:
+            current = json.load(fh)
+    except FileNotFoundError:
+        current = {}
+    except (OSError, ValueError):
+        raise SettingError("config.json is not valid JSON; fix it by hand first") from None
+    if not isinstance(current, dict):
+        raise SettingError("config.json is not a JSON object; fix it by hand first")
+    current[key] = value
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    write_private_text(path, json.dumps(current, indent=2, ensure_ascii=False) + "\n")
 
 
 def runtime_dir():
@@ -276,10 +395,16 @@ class Vault:
         master, slave = pty.openpty()
         # A wide pty keeps readline from redisplaying long input across lines.
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 4096, 0, 0))
+        # Every check on the cli's answers matches its English messages ("Could
+        # not find entry with path", "Error ..."). keepassxc-cli translates
+        # them, so on a French desktop a missing entry answered "Impossible de
+        # trouver l'entrée..." and that sentence was taken for the password.
+        # Pin the language; C.UTF-8 keeps entry names in UTF-8.
+        env = dict(os.environ, LC_ALL="C.UTF-8", LANGUAGE="en")
         self.proc = subprocess.Popen(
             [cli, "open", self.database],
             stdin=slave, stdout=slave, stderr=slave,
-            close_fds=True, start_new_session=True,
+            close_fds=True, start_new_session=True, env=env,
         )
         os.close(slave)
         self.master = master
@@ -406,7 +531,41 @@ class Vault:
             info[key] = value.split("\n", 1)[0] + " ⏎…" if "\n" in value else value
         return info
 
-    def field(self, entry, name):
+    def attributes(self, entry):
+        """Names of the entry's additional attributes that hold something.
+
+        Names only leave this method. The cli has no command that lists names,
+        so they are read off `show --all`, whose output is ambiguous: a note or
+        a multi-line value containing "PIN: 1234" looks like an attribute. So a
+        name counts only once the cli has answered for it; whatever was merely
+        text in a note is unknown to it and is dropped, unseen by any caller.
+        """
+        out = self.run(f"show --all -- {kpquote(entry)}")
+        if any("Could not find entry with path" in ln for ln in out):
+            raise LockedError(f"no such entry: {entry}")
+        start = next((i + 1 for i, ln in enumerate(out)
+                      if re.fullmatch(r"Uuid: \{[0-9a-fA-F-]{36}\}", ln)), len(out))
+        names, tried = [], set()
+        for ln in out[start:start + 400]:
+            # A name may itself contain ": ", so each split is a candidate.
+            cuts = [m.start() for m in re.finditer(r":(?= |$)", ln)][:4]
+            for cut in cuts:
+                name = ln[:cut]
+                if name.casefold() in tried or not offerable(name):
+                    continue
+                tried.add(name.casefold())
+                if len(tried) > 100 or len(names) >= 40:
+                    return names
+                value = self.run(f"show -a {kpquote(name)} -- {kpquote(entry)}")
+                known = not any(v.startswith("ERROR:") for v in value)
+                if known and "".join(value):
+                    names.append(name)
+                del value
+                if known:
+                    break
+        return names
+
+    def field(self, entry, name, multiline=False):
         """Fetch one attribute. The only method that yields a secret."""
         out = self.run(f"show -a {kpquote(name)} -- {kpquote(entry)}")
         for ln in out:
@@ -415,12 +574,49 @@ class Vault:
             if ln.startswith(("Unknown command", "Unknown option", "ERROR:", "Usage:")):
                 raise LockedError("keepassxc-cli rejected the request")
         value = "\n".join(out).strip("\n")
-        if "\n" in value:
+        if "\n" in value and not multiline:
             # A line break pasted into a form submits it, and the pane could
             # only ever have shown the first line. Refuse rather than diverge.
             raise LockedError(f"{name} spans several lines; refusing to type it")
         return value
 
+    def totp(self, entry):
+        """The entry's current TOTP code, via `show -t`. Yields a secret."""
+        out = self.run(f"show -t -- {kpquote(entry)}")
+        for ln in out:
+            if "Could not find entry with path" in ln:
+                raise LockedError(f"no such entry: {entry}")
+        value = "\n".join(out).strip("\n")
+        # An entry without TOTP answers with an error line, not a code.
+        if not TOTP_RE.fullmatch(value):
+            raise LockedError("that entry has no usable TOTP")
+        return value
+
+
+# A current TOTP code: 6-8 digits, or Steam Guard's 5 characters. Anything else
+# (an error message, an empty line) must never be pasted as if it were a code.
+TOTP_RE = re.compile(r"[0-9]{6,8}|[23456789BCDFGHJKMNPQRTVWXY]{5}")
+
+
+# Attributes KeePassXC and its relatives keep for themselves. The TOTP seed and
+# a passkey's private key are worth more than any code or password they yield,
+# and nobody types them; the rest is bookkeeping. The cli matches names without
+# regard to case, so this does too.
+HIDDEN_ATTRIBUTE_RE = re.compile(
+    r"title|username|password|url|notes|uuid|tags"
+    r"|otp|totp (seed|settings)|(time|hmac)otp-.*"
+    r"|kpex_.*|kph: .*|kp2a_.*|_.*"
+    r"|keepasshttp settings|keepassxc-browser settings", re.IGNORECASE)
+
+
+def offerable(name):
+    return (0 < len(name) <= 100 and name.isprintable() and name == name.strip()
+            and not HIDDEN_ATTRIBUTE_RE.fullmatch(name))
+
+
+# How a request names an additional attribute, so one called "Notes " or
+# "TOTP" can never be confused with a field of the entry itself.
+ATTRIBUTE_PREFIX = "attr:"
 
 INJECTION_RE = re.compile(r"[\r\n\x00]")
 
@@ -879,7 +1075,7 @@ def system_binary(name):
 SEQUENCE_RE = re.compile(r"\{([A-Z]+)\}")
 
 FILL_KEYS = {"TAB": "Tab", "ENTER": "Return"}
-FILL_FIELDS = {"USERNAME": "UserName", "PASSWORD": "Password"}
+FILL_FIELDS = {"USERNAME": "UserName", "PASSWORD": "Password", "TOTP": "TOTP"}
 
 
 def parse_sequence(text):
@@ -979,8 +1175,64 @@ def paste(secret, cfg, expect_window=""):
     return proc.returncode == 0
 
 
+class Clipboard:
+    """The one copied field, owned by a wl-copy this agent can end.
+
+    A paste holds the clipboard for a fraction of a second; a copy has to last
+    until you press Ctrl+V yourself. So it gets an end that does not depend on
+    this process: wl-copy runs under timeout(1), which kills it when the time
+    is up even if the agent has been killed first. Locking the vault, copying
+    something else from it, or the agent exiting ends it sooner. Copying
+    anything elsewhere also ends it -- wl-copy exits when it loses ownership,
+    so clearing never wipes what another application put there.
+    """
+
+    def __init__(self):
+        self.proc = None
+
+    def hold(self, secret, seconds):
+        self.clear()
+        wl_copy, timeout = system_binary("wl-copy"), system_binary("timeout")
+        if wl_copy is None or timeout is None:
+            return False
+        try:
+            # stdin, never argv; --sensitive keeps it out of clipboard history.
+            self.proc = subprocess.Popen(
+                [timeout, "--kill-after=1", f"{seconds:g}", wl_copy,
+                 "--type", "text/plain", "--sensitive", "--foreground"],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True)
+            self.proc.stdin.write(secret.encode())
+            self.proc.stdin.close()
+        except OSError:
+            self.clear()
+            return False
+        # An owner that died at once (no compositor) copied nothing; saying
+        # "copied" would have you paste whatever was there before.
+        time.sleep(0.1)
+        if self.proc.poll() is not None:
+            self.proc = None
+            return False
+        return True
+
+    def collect(self):
+        """Reap an owner that has ended on its own, so none stays a zombie."""
+        if self.proc is not None and self.proc.poll() is not None:
+            self.proc = None
+
+    def clear(self):
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                reap(self.proc, 0)
+            self.proc = None
+
+
+COPY_LABELS = {"username": "Username", "password": "Password", "totp": "TOTP code"}
+
+
 class Agent:
     def __init__(self):
+        self.clipboard = Clipboard()
         self.cfg = load_config()
         self.vault = Vault(self.cfg["database"])
         self.last_activity = time.monotonic()
@@ -989,6 +1241,7 @@ class Agent:
         self.config_stamp = None
         self.entry_index = None          # paths only, rebuilt on each unlock
         self.meta_cache = {}             # path -> username/url, for display
+        self.attribute_cache = {}        # path -> names of additional attributes
         self.usage = self.load_usage()
         self.published = None
         try:
@@ -1006,6 +1259,7 @@ class Agent:
         remaining = self.idle_remaining()
         if remaining is not None and remaining <= 0 and self.vault.unlocked:
             log("idle timeout reached")
+            self.clipboard.clear()
             self.vault.lock()
             self.entry_index = None
             self.meta_cache = {}
@@ -1024,10 +1278,12 @@ class Agent:
                 "state": self.state(),
                 "database": self.vault.database,
                 "idle_remaining": self.idle_remaining(),
+                "remember_for": self.cfg["remember_for"],
                 "unlocked_for": (time.time() - opened) if opened else None,
             }
 
         if cmd == "lock":
+            self.clipboard.clear()
             self.vault.lock()
             self.entry_index = None
             self.meta_cache = {}
@@ -1039,6 +1295,23 @@ class Agent:
             self.config_stamp = None      # force it, even if mtime is unchanged
             self.refresh_config()
             return {"ok": True, "state": self.state()}
+
+        # The settings view. Neither needs the vault open: they are about the
+        # picker, not about what the vault holds.
+        if cmd == "settings":
+            return settings_view(self.cfg)
+
+        if cmd == "set":
+            key = str(request.get("key", ""))
+            try:
+                value = parse_setting(key, request.get("value"))
+                store_setting(key, value)
+            except (SettingError, OSError) as exc:
+                return {"ok": False, "error": str(exc)}
+            self.config_stamp = None
+            self.refresh_config()
+            log(f"setting changed: {key}")
+            return settings_view(self.cfg)
 
         if cmd == "unlock":
             if self.vault.unlocked:
@@ -1075,6 +1348,37 @@ class Agent:
                 return {"ok": False,
                         "error": f"{name} is not a field this agent will type"}
             return self.deliver(entry, [("field", name)], request)
+
+        if cmd == "copy":
+            self.require_unlocked()
+            entry = str(request.get("entry", ""))
+            name = str(request.get("field", "Password"))
+            if not entry:
+                return {"ok": False, "error": "no entry given"}
+            if not self.field_allowed(name):
+                return {"ok": False,
+                        "error": f"{name} is not a field this agent will copy"}
+            return self.copy(entry, name)
+
+        if cmd == "details":
+            # What the entry has, never what it holds: whether there is a TOTP
+            # code (computed and dropped here) and the names of its additional
+            # attributes, so the picker can list what will work.
+            self.require_unlocked()
+            entry = str(request.get("entry", ""))
+            has = False
+            if entry and self.field_allowed("TOTP"):
+                try:
+                    has = bool(self.vault.totp(entry))
+                except LockedError:
+                    self.require_unlocked()
+            names = []
+            if entry and self.cfg.get("custom_attributes", True):
+                try:
+                    names = self.attribute_names(entry)
+                except LockedError:
+                    self.require_unlocked()
+            return {"ok": True, "entry": entry, "totp": has, "attributes": names}
 
         if cmd == "fill":
             self.require_unlocked()
@@ -1144,7 +1448,15 @@ class Agent:
             total -= len(dropped)
         return rows, total
 
+    def attribute_names(self, entry):
+        if entry not in self.attribute_cache:
+            self.attribute_cache[entry] = self.vault.attributes(entry)
+        return self.attribute_cache[entry]
+
     def field_allowed(self, name):
+        if str(name).startswith(ATTRIBUTE_PREFIX):
+            # Whether this entry has it is settled in fetch().
+            return bool(self.cfg.get("custom_attributes", True))
         allowed = self.cfg.get("allowed_fields") or ["UserName", "Password"]
         return any(str(name).lower() == str(a).lower() for a in allowed)
 
@@ -1177,8 +1489,7 @@ class Agent:
                 time.sleep(float(self.cfg.get("fill_step_delay", 0.12)))
                 continue
 
-            secret = self.vault.field(entry, value)
-            self.touch()
+            secret = self.fetch(entry, value)
             if not secret:
                 if not delivered_any:
                     return {"ok": False,
@@ -1203,8 +1514,53 @@ class Agent:
             self.record_use(entry)
         return {"ok": True}
 
+    def fetch(self, entry, name, multiline=False):
+        if name.startswith(ATTRIBUTE_PREFIX):
+            name = name[len(ATTRIBUTE_PREFIX):]
+            # The listed names are the only ones served. Asking the cli
+            # directly would answer for the notes and the TOTP seed as well.
+            if name not in self.attribute_names(entry):
+                raise LockedError("that entry has no such attribute")
+            secret = self.vault.field(entry, name, multiline)
+        elif name.lower() == "totp":
+            secret = self.vault.totp(entry)
+        else:
+            secret = self.vault.field(entry, name)
+        self.touch()
+        return secret
+
+    def copy(self, entry, name):
+        """Put one field on the clipboard for a bounded time.
+
+        The picker has closed by the time this answers, so the outcome is a
+        notification. It names the field, never the entry or the value.
+        """
+        label = COPY_LABELS.get(name.lower(), name.removeprefix(ATTRIBUTE_PREFIX))
+        try:
+            # Several lines are fine here: you choose where they go.
+            secret = self.fetch(entry, name,
+                                multiline=name.startswith(ATTRIBUTE_PREFIX))
+        except LockedError as exc:
+            notify("KeePass Picker", f"{label} not copied: "
+                   + ("the vault is locked." if not self.vault.unlocked
+                      else "this entry has none that can be used."))
+            raise exc
+        if not secret:
+            notify("KeePass Picker", f"{label} not copied: it is empty.")
+            return {"ok": False, "error": f"{name} is empty for that entry"}
+        seconds = float(self.cfg["clipboard_clear"])
+        ok = self.clipboard.hold(secret, seconds)
+        del secret
+        if not ok:
+            notify("KeePass Picker", f"{label} not copied: the clipboard refused it.")
+            return {"ok": False, "error": "could not copy"}
+        notify("KeePass Picker", f"{label} copied. Clears in {seconds:g} seconds.")
+        self.record_use(entry)
+        return {"ok": True, "clears_in": seconds}
+
     def build_index(self):
         self.meta_cache = {}
+        self.attribute_cache = {}
         try:
             self.entry_index = self.vault.index()
             log(f"indexed {len(self.entry_index)} entries")
@@ -1309,6 +1665,7 @@ class Agent:
         self.config_stamp = stamp
         self.cfg = load_config()
         if self.cfg["database"] != self.vault.database:
+            self.clipboard.clear()
             self.vault.lock()
             self.vault = Vault(self.cfg["database"])
             self.entry_index = None
@@ -1385,6 +1742,7 @@ class Agent:
         try:
             while True:
                 self.expire_if_idle()
+                self.clipboard.collect()
                 self.publish()
                 if not self.owns(path):
                     # Our socket was removed or replaced -- the runtime dir was
@@ -1401,6 +1759,7 @@ class Agent:
                 finally:
                     conn.close()
         finally:
+            self.clipboard.clear()
             self.vault.lock()
             self.entry_index = None
             self.published = None

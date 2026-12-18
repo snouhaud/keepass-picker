@@ -1,5 +1,6 @@
 """Shared fixtures. No test ever touches the real vault, agent or clipboard."""
 
+import base64
 import json
 import os
 import shutil
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from xml.sax.saxutils import escape
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(REPO, "bin")
@@ -55,6 +57,28 @@ def make_vault(root, password=PROBE_PASSWORD, entries=None, usernames=None):
     for title, value in entries.items():
         run_cli(["add", "-p", "-u", usernames.get(title, "u"), "--", path, title],
                 f"{password}\n{value}\n{value}\n")
+    return path
+
+
+def import_vault(root, strings, password=PROBE_PASSWORD):
+    """A vault with one entry holding exactly `strings`.
+
+    Through XML, because `add` cannot set an additional attribute.
+    """
+    def b64(n):
+        return base64.b64encode(n.to_bytes(16, "big")).decode()
+
+    fields = "".join(
+        f"<String><Key>{escape(k)}</Key><Value>{escape(v)}</Value></String>"
+        for k, v in strings.items())
+    xml = os.path.join(root, "import.xml")
+    with open(xml, "w") as fh:
+        fh.write('<?xml version="1.0" encoding="UTF-8"?><KeePassFile><Meta/>'
+                 f"<Root><Group><UUID>{b64(1)}</UUID><Name>Root</Name>"
+                 f"<Entry><UUID>{b64(2)}</UUID>{fields}</Entry></Group></Root></KeePassFile>")
+    path = os.path.join(root, "probe.kdbx")
+    run_cli(["import", "-p", xml, path], f"{password}\n{password}\n")
+    os.unlink(xml)
     return path
 
 
@@ -170,6 +194,11 @@ def desktop_log(root):
     return os.path.join(root, "desktop.log")
 
 
+def copied_path(root):
+    """What the stub wl-copy was last handed; .argv and .pid sit beside it."""
+    return os.path.join(root, "copied.txt")
+
+
 def plugin_tree(root, pinentry):
     """A copy of bin/ for the sandbox, as the agent would find it installed.
 
@@ -189,6 +218,17 @@ def plugin_tree(root, pinentry):
         with open(stubs[name], "w") as fh:
             fh.write(f'#!/bin/bash\nprintf \'%s\\n\' "{name} $*" >> {desktop_log(root)!r}\n')
         os.chmod(stubs[name], 0o755)
+    # A copy would otherwise reach the live clipboard. Like the real wl-copy
+    # --foreground, the stub stays until it is killed; it records what it was
+    # given, how it was called, and its pid.
+    stubs["wl-copy"] = os.path.join(stubdir, "wl-copy")
+    with open(stubs["wl-copy"], "w") as fh:
+        fh.write("#!/bin/bash\n"
+                 f"cat > {copied_path(root)!r}\n"
+                 f"printf '%s\\n' \"$*\" > {copied_path(root) + '.argv'!r}\n"
+                 f"echo $$ > {copied_path(root) + '.pid'!r}\n"
+                 "exec /usr/bin/sleep 60\n")
+    os.chmod(stubs["wl-copy"], 0o755)
     agent = os.path.join(bindir, "keepass-agent")
     with open(agent, "w") as fh:
         fh.write(AGENT_UNDER_TEST.format(stubs=stubs))
@@ -200,7 +240,7 @@ def plugin_tree(root, pinentry):
 # commands its scripts use. Each fake records that it ran and fails. The agent
 # and both scripts must reach none of them -- see HIJACK_LOG.
 HIJACKABLE = ("python3", "keepassxc-cli", "pinentry", "pinentry-qt",
-              "pinentry-gnome3", "pinentry-gtk", "wl-copy", "wtype", "hyprctl",
+              "pinentry-gnome3", "pinentry-gtk", "wl-copy", "wtype", "hyprctl", "timeout",
               "qt6ct", "notify-send", "omarchy-notification-send", "setsid",
               "flock", "cat", "stat", "readlink", "dirname", "sleep", "id",
               "mkdir", "chmod", "sed")

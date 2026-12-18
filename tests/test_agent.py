@@ -19,9 +19,10 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from helpers import (BIN, HIJACKABLE, INJECTED_ENV, PROBE_ENTRIES,      # noqa: E402
-                     PROBE_PASSWORD, agent_pids, cleanup, ctl, desktop_log,
+                     PROBE_PASSWORD, agent_pids, cleanup, copied_path, ctl,
+                     desktop_log,
                      fake_pinentry, helper_env_path, hijack_log, hostile_env,
-                     hostile_path, make_vault, make_vault_at, plugin_bin,
+                     hostile_path, import_vault, make_vault, make_vault_at, plugin_bin,
                      plugin_ctl, plugin_tree, read_env_file, recording_insert,
                      sandbox, sandbox_env, stop_agent, write_config)
 
@@ -123,7 +124,7 @@ class NeverReturnsASecret(AgentTestCase):
 
     def test_no_reply_carries_the_password(self):
         self.unlocked()
-        for args in (("status",), ("search", "Plain"), ("insert", "/Plain"),
+        for args in (("status",), ("search", "Plain"), ("insert", "/Plain"), ("copy", "/Plain"),
                      ("search", "val"), ("lock",)):
             with self.subTest(command=args):
                 raw = json.dumps(ctl(self.root, *args, env=self.env))
@@ -140,7 +141,7 @@ class NeverReturnsASecret(AgentTestCase):
         self.unlocked()
         sock = os.path.join(self.env["XDG_RUNTIME_DIR"], "keepass-picker",
                             "agent.sock")
-        for cmd in ("show", "get", "field", "reveal", "read", "copy", "dump"):
+        for cmd in ("show", "get", "field", "reveal", "read", "dump"):
             with self.subTest(cmd=cmd):
                 reply = raw_request(sock, {"cmd": cmd, "entry": "/Plain",
                                            "field": "Password"})
@@ -379,6 +380,64 @@ class NoticesANewDatabase(AgentTestCase):
             json.dump(saved, fh)
 
 
+class Settings(AgentTestCase):
+    """The settings view's two commands, over the real socket."""
+
+    def cfg_path(self):
+        return os.path.join(self.root, "config", "keepass-picker", "config.json")
+
+    def saved(self):
+        with open(self.cfg_path()) as fh:
+            return json.load(fh)
+
+    def tearDown(self):
+        write_config(self.root, idle_timeout=self.idle_timeout)
+        self.ctl("reload")
+
+    def test_they_answer_while_the_vault_is_locked(self):
+        self.ctl("lock")
+        reply = self.ctl("settings")
+        self.assertTrue(reply.get("ok"), reply)
+        self.assertEqual(reply["values"]["clipboard_clear"], 20)
+        self.assertEqual(reply["database"], os.path.join(self.root, "probe.kdbx"))
+        self.assertEqual(self.ctl("status")["state"], "locked")
+
+    def test_a_change_is_written_and_every_other_key_kept(self):
+        before = self.saved()
+        reply = self.ctl("set", "remember_for", "300")
+        self.assertTrue(reply.get("ok"), reply)
+        self.assertEqual(reply["values"]["remember_for"], 300)
+        after = self.saved()
+        self.assertEqual(after.pop("remember_for"), 300)
+        self.assertEqual(after, before)
+        self.assertEqual(self.ctl("status")["remember_for"], 300)
+        mode = stat.S_IMODE(os.stat(self.cfg_path()).st_mode)
+        self.assertEqual(mode, 0o600)
+
+    def test_a_refused_value_leaves_the_file_alone(self):
+        before = self.saved()
+        for key, value in (("clipboard_clear", "0"), ("allowed_fields", "Notes"),
+                           ("database", "/etc/passwd"), ("pinentry", "sh"),
+                           ("paste_key", "ctrl+$(id)")):
+            with self.subTest(key=key):
+                reply = self.ctl("set", key, value)
+                self.assertFalse(reply.get("ok"), reply)
+                self.assertTrue(reply.get("error"))
+        self.assertEqual(self.saved(), before)
+
+    def test_a_broken_config_is_not_overwritten(self):
+        with open(self.cfg_path(), "w") as fh:
+            fh.write("{ half written")
+        reply = self.ctl("set", "frecency", "false")
+        self.assertFalse(reply.get("ok"), reply)
+        with open(self.cfg_path()) as fh:
+            self.assertEqual(fh.read(), "{ half written")
+
+    def test_a_switch_is_stored_as_a_boolean(self):
+        self.assertTrue(self.ctl("set", "search_notes", "false").get("ok"))
+        self.assertIs(self.saved()["search_notes"], False)
+
+
 class NothingWaitsForever(AgentTestCase):
     """A hanging helper must never be able to wedge omarchy-shell.
 
@@ -530,6 +589,186 @@ class TheFocusGuard(AgentTestCase):
         self.assertTrue(self.ctl("insert", "/Plain")["ok"])
 
 
+class Copying(AgentTestCase):
+    """A copied field outlives the request, so what ends it is the subject."""
+
+    def setUp(self):
+        for suffix in ("", ".argv", ".pid"):
+            try:
+                os.unlink(copied_path(self.root) + suffix)
+            except FileNotFoundError:
+                pass
+        write_config(self.root)
+        self.unlocked()
+
+    def tearDown(self):
+        self.ctl("lock")
+        write_config(self.root)
+
+    def read(self, suffix=""):
+        with open(copied_path(self.root) + suffix) as fh:
+            return fh.read()
+
+    def owner_alive(self, pid):
+        try:
+            with open(f"/proc/{pid}/stat") as fh:
+                return fh.read().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+
+    def copy(self, *args):
+        reply = self.ctl("copy", *args)
+        self.assertTrue(reply.get("ok"), reply)
+        deadline = time.time() + 3
+        while not os.path.exists(copied_path(self.root) + ".pid") and time.time() < deadline:
+            time.sleep(0.02)
+        return reply, int(self.read(".pid"))
+
+    def assertEnds(self, pid, within):
+        deadline = time.time() + within
+        while self.owner_alive(pid) and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(self.owner_alive(pid), "the clipboard owner is still alive")
+
+    def test_the_value_goes_to_the_clipboard_and_nowhere_else(self):
+        reply, _ = self.copy("/Plain", "Password")
+        self.assertEqual(self.read(), SECRET)
+        self.assertNotIn(SECRET, json.dumps(reply))
+        self.assertNotIn(SECRET, self.read(".argv"))
+        self.assertIn("--sensitive", self.read(".argv"))
+        with open(desktop_log(self.root)) as fh:
+            self.assertNotIn(SECRET, fh.read())
+
+    def test_a_username_can_be_copied(self):
+        self.copy("/Plain", "UserName")
+        self.assertEqual(self.read(), "u")
+
+    def test_it_clears_when_its_time_is_up(self):
+        write_config(self.root, clipboard_clear=1)
+        reply, pid = self.copy("/Plain")
+        self.assertEqual(reply["clears_in"], 1)
+        self.assertEnds(pid, 4)
+
+    def test_it_clears_on_lock(self):
+        _, pid = self.copy("/Plain")
+        self.assertTrue(self.owner_alive(pid))
+        self.ctl("lock")
+        self.assertEnds(pid, 2)
+
+    def test_it_clears_even_when_the_agent_is_killed(self):
+        write_config(self.root, clipboard_clear=2)
+        _, pid = self.copy("/Plain")
+        for agent_pid in agent_pids(self.env["XDG_RUNTIME_DIR"]):
+            os.kill(agent_pid, signal.SIGKILL)
+        self.assertEnds(pid, 5)
+        os.unlink(os.path.join(self.env["XDG_RUNTIME_DIR"], "keepass-picker", "agent.sock"))
+
+    def test_a_second_copy_replaces_the_first(self):
+        _, first = self.copy("/Plain")
+        os.unlink(copied_path(self.root) + ".pid")
+        self.copy("/Space Name")
+        self.assertEnds(first, 2)
+        self.assertEqual(self.read(), PROBE_ENTRIES["Space Name"])
+
+    def test_other_fields_and_missing_entries_copy_nothing(self):
+        for args in (("/Plain", "Notes"), ("/Plain", "TOTP"), ("/No Such Entry",)):
+            self.assertFalse(self.ctl("copy", *args).get("ok"), args)
+        self.assertFalse(os.path.exists(copied_path(self.root)))
+
+    def test_it_refuses_while_locked(self):
+        self.ctl("lock")
+        self.assertFalse(self.ctl("copy", "/Plain").get("ok"))
+        self.assertFalse(self.ctl("details", "/Plain").get("ok"))
+        self.assertFalse(os.path.exists(copied_path(self.root)))
+
+    def test_details_answers_yes_or_no_and_never_the_code(self):
+        reply = self.ctl("details", "/Plain")
+        self.assertEqual(reply, {"ok": True, "entry": "/Plain", "totp": False,
+                                 "attributes": []})
+
+
+class AdditionalAttributes(AgentTestCase):
+    """Listed by name, served by name, and only the ones that are listed."""
+
+    NAMES = ["Client ID", "Multi", "PIN", 'Quote"d é', "a: b"]
+    VALUES = ("C-42", "9876", "colon-value", "quoted-value", "l2-value",
+              "NOTE-SECRET", "JBSWY3DPEHPK3PXP", "PASSKEY-KEY")
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        os.unlink(os.path.join(cls.root, "probe.kdbx"))
+        import_vault(cls.root, {
+            "Title": "Bank", "UserName": "u", "Password": "bank-pass",
+            "URL": "https://bank.example",
+            # Reads exactly like the attributes below it, and like the line
+            # that the list of them starts after.
+            "Notes": "first\nUuid: {00000000-0000-0000-0000-000000000000}\n"
+                     "Recovery: NOTE-SECRET\nend",
+            "Client ID": "C-42", "PIN": "9876", "a: b": "colon-value",
+            'Quote"d é': "quoted-value", "Multi": "l1\nFake: l2-value",
+            "Empty": "",
+            "otp": "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&period=30&digits=6",
+            "KPEX_PASSKEY_PRIVATE_KEY_PEM": "PASSKEY-KEY"})
+
+    def setUp(self):
+        for path in (self.record, copied_path(self.root)):
+            if os.path.exists(path):
+                os.unlink(path)
+        self.unlocked()
+
+    def test_the_names_are_listed_and_no_value_is(self):
+        reply = self.ctl("details", "/Bank")
+        self.assertEqual(sorted(reply["attributes"]), sorted(self.NAMES))
+        self.assertTrue(reply["totp"])
+        for value in self.VALUES:
+            self.assertNotIn(value, json.dumps(reply))
+
+    def test_each_can_be_typed(self):
+        for name, value in (("PIN", "9876"), ("a: b", "colon-value"),
+                            ('Quote"d é', "quoted-value")):
+            with self.subTest(name=name):
+                self.assertTrue(self.ctl("insert", "/Bank", "attr:" + name)["ok"])
+                self.assertEqual(delivered(self.record)[-1], value)
+
+    def test_several_lines_are_copied_but_never_typed(self):
+        self.assertFalse(self.ctl("insert", "/Bank", "attr:Multi").get("ok"))
+        self.assertFalse(os.path.exists(self.record))
+        self.assertTrue(self.ctl("copy", "/Bank", "attr:Multi")["ok"])
+        with open(copied_path(self.root)) as fh:
+            self.assertEqual(fh.read(), "l1\nFake: l2-value")
+
+    def test_what_is_not_listed_is_refused(self):
+        for name in ("Notes", "notes", "otp", "OTP", "Password", "Uuid", "Recovery",
+                     "Fake", "Empty", "KPEX_PASSKEY_PRIVATE_KEY_PEM", "pin", "Nope", ""):
+            for cmd in ("insert", "copy"):
+                with self.subTest(cmd=cmd, name=name):
+                    self.assertFalse(self.ctl(cmd, "/Bank", "attr:" + name).get("ok"))
+        self.assertFalse(os.path.exists(self.record))
+        self.assertFalse(os.path.exists(copied_path(self.root)))
+
+    def test_they_can_be_turned_off(self):
+        write_config(self.root, custom_attributes=False)
+        try:
+            self.assertEqual(self.ctl("details", "/Bank")["attributes"], [])
+            self.assertFalse(self.ctl("insert", "/Bank", "attr:PIN").get("ok"))
+        finally:
+            write_config(self.root)
+
+
+class HasTotpWithACode(unittest.TestCase):
+    def test_the_code_is_dropped(self):
+        a = agent.Agent.__new__(agent.Agent)
+        a.cfg = dict(agent.DEFAULTS)
+        a.refresh_config = lambda: None
+        a.vault = type("V", (), {"unlocked": True, "totp": lambda self, e: "123456",
+                                "attributes": lambda self, e: []})()
+        a.attribute_cache = {}
+        self.assertEqual(a.handle({"cmd": "details", "entry": "/X"}),
+                         {"ok": True, "entry": "/X", "totp": True,
+                          "attributes": []})
+
+
 class NotesAreNotReachable(AgentTestCase):
     """Notes hold PINs, PUKs, API keys and recovery codes.
 
@@ -559,7 +798,7 @@ class NotesAreNotReachable(AgentTestCase):
 
     def test_arbitrary_fields_are_refused(self):
         self.unlocked()
-        for name in ("Notes", "TOTP", "otp", "notes", "Custom"):
+        for name in ("Notes", "otp", "notes", "Custom"):
             with self.subTest(field=name):
                 reply = self.ctl("insert", "/Plain", name)
                 self.assertFalse(reply.get("ok"), f"{name} was allowed")
@@ -568,6 +807,15 @@ class NotesAreNotReachable(AgentTestCase):
         self.unlocked()
         self.assertTrue(self.ctl("insert", "/Plain", "Password")["ok"])
         self.assertTrue(self.ctl("insert", "/Plain", "UserName")["ok"])
+
+    def test_totp_is_allowed_but_an_entry_without_one_pastes_nothing(self):
+        # The probe vault is built with keepassxc-cli, which cannot attach an
+        # otp attribute, so this entry has none: the request must fail, and no
+        # error text may reach the clipboard as if it were a code.
+        self.unlocked()
+        reply = self.ctl("insert", "/Plain", "TOTP")
+        self.assertFalse(reply.get("ok"))
+        self.assertNotIn("is not a field this agent will type", reply.get("error", ""))
 
     def test_no_reply_ever_carries_a_note(self):
         self.unlocked()

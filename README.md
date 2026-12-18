@@ -5,7 +5,7 @@ window you were just in. **Read-only and offline.** KeePassXC stays the
 engine, the writer and the security boundary; this plugin only asks it
 questions.
 
-![The picker: a ranked list of entries on the left, and a pane confirming the title, the app that will receive the keystrokes, username, URL and last use on the right](preview.png)
+![The picker: on the left, ranked results with each entry's username and site; on the right, the actions for one entry, grouped into type, copy and open, each with its shortcut](preview.png)
 
 ## Why you will want it
 
@@ -18,7 +18,11 @@ questions.
 - **Ranked, and honest about why.** What you typed always wins; what you use
   breaks ties. The matched characters are highlighted, and a row says when it
   matched on the URL or the username rather than the title.
-- **You see where the password is going before you press Enter.** The pane
+- **Everything else is one key away.** `→` lists what can be done with an
+  entry: type or copy its username, password, TOTP code or additional
+  attributes, or open its site.
+  Each action shows the shortcut that does it directly.
+- **You see where the password is going before you press Enter.** The picker
   names the app that has focus, so a password never lands in the wrong field —
   and if focus moves while the picker is up, nothing is typed at all.
 - **Nothing leaves the machine.** No network port, no daemon you did not ask
@@ -110,29 +114,46 @@ query shows the entries you use most, and every keystroke narrows the list.
 | `Enter` | Type the **password** into the window you came from |
 | `Shift+Enter` | Type the **username** |
 | `Ctrl+Enter` | Type **both** — username, Tab, password |
-| `↑` `↓` / `Tab` `Shift+Tab` | Move through the results |
+| `Alt+Enter` | Type the current **TOTP** code |
+| `→` / `←` | Open the entry's actions / back to the results |
+| `Ctrl+B` `Ctrl+C` `Ctrl+T` | Copy the username, password or TOTP code |
+| `Enter` / `Ctrl+C` on an additional attribute | Type it / copy it |
 | `Ctrl+U` | Open the entry's URL (`http`/`https` only) |
-| `Ctrl+L` | Lock the vault |
-| `Esc` | Clear the query; again to dismiss |
+| `Ctrl+P` | Open the URL and copy the password |
+| `↑` `↓` / `Tab` `Shift+Tab` | Move through the results or the actions |
+| `Ctrl+L` | Lock the vault, and clear a copied field |
+| `Ctrl+,` | Open the settings, and back |
+| `Esc` | Back from the actions or the settings; clear the query; dismiss |
 
 **Enter delivers; the modifier picks the field.** That rule holds in every
 window — the picker never guesses from where you are. `Ctrl+Enter` sends a real
 Tab between the fields, so in a terminal it will trigger completion rather than
 move to a second field; it carries no trailing Enter, so nothing runs.
 
-Each row is the entry's title over its username. The pane beside the list
-describes the row under the cursor: **title**, **will type into** (the app that
-has focus), **username**, **URL** and **last used**. It shows enough to commit
-with confidence and nothing that would need hiding.
+Each row is the entry's title over its username, with its site on the right.
+The line above the list names the app that will receive what you type. The
+actions show the entry's username, site and last use, and dim what it does not
+have. Its additional attributes (KeePassXC's _Advanced_ tab) come last, by name.
+Whether there is a TOTP code and what the attributes are called is all the
+picker is told; no code and no value is ever shown.
+
+Reopen the picker within two minutes (`remember_for`) and it is where you left
+it: same search, same entry, same action. That is for a login that asks for the
+username, the password and the code on separate pages. The restored search is
+selected, so typing starts a new one. `Esc` out of the picker, or a locked
+vault, forgets it.
+
+A copied field clears itself after 20 seconds (`clipboard_clear`), or as soon
+as the vault locks. Copying anything else in the meantime is left alone.
 
 The bar glyph is a padlock: closed while locked, open while unlocked. Click it
-to open the picker.
+to open the picker; right-click it to open the settings.
 
 ## Security
 
 The design has one rule everything else follows from: **the vault is decrypted
 in exactly one place — inside `keepassxc-cli` — and a credential leaves it only
-to be pasted, never to be shown, stored or answered over a socket.** The
+to be pasted or copied, never to be shown, stored or answered over a socket.** The
 processes between the two are named below, with what each one holds and for
 how long.
 
@@ -163,7 +184,7 @@ or an environment variable, and never kept in a store that hands it back.
 **What the agent will and will not do.** It answers `search` with entry paths,
 usernames and URLs. When asked to `insert`, it fetches the field and pastes it
 itself — **no secret ever crosses the socket, and no secret ever enters QML.**
-It will fetch and type `UserName` and `Password` and nothing else; a request
+It will fetch `UserName`, `Password`, the current TOTP code and the entry's additional attributes, and nothing else; a request
 for `Notes` or any other field is refused (`allowed_fields`). Notes routinely
 hold PINs, PUKs, API keys and recovery codes, so they are never fetched,
 displayed, stored or typed.
@@ -183,13 +204,29 @@ password is not, so it stops there. A value spanning several lines is refused
 rather than typed: a line break submits most forms, and the pane could only
 have shown you its first line.
 
+**The copy path.** A copy has to last until you paste it yourself, so it is the
+one case where a secret stays on the clipboard for seconds. The agent hands it
+on stdin to `wl-copy --sensitive`, run under `timeout`, so it ends on time even
+if the agent is killed. Locking, quitting or another copy ends it sooner. Until
+then any application you use can read it; typing into the window is the safer
+of the two. No window is checked, because none is involved.
+
+**Additional attributes.** An attribute is served only if it is on the list the
+agent made for that entry. `keepassxc-cli` has no command that lists names, so
+the agent reads them from `show --all`, notes included, and keeps only the
+names the cli then confirms: a note line reading `PIN: 1234` is not an
+attribute and goes no further than the agent. The TOTP seed, passkey keys and
+KeePassXC's own bookkeeping are never offered or served. A value of several
+lines can be copied but not typed. Set `"custom_attributes": false` to turn all
+of this off.
+
 **What it runs, from where, and with what.** Only programs in `/usr/bin`, each
 by its absolute path, after checking that root owns the file and every
 directory above it and that nobody else can write to them — never whatever
 `$PATH` finds first. `pinentry` is handed the master password and
 `keepassxc-cli` the vault, so a fake of either in `~/.local/bin` or a version
 manager's shims would otherwise receive them. The same holds for `wl-copy`,
-`wtype`, `hyprctl`, `xdg-open` and the agent's own interpreter
+`timeout`, `wtype`, `hyprctl`, `xdg-open` and the agent's own interpreter
 (`#!/usr/bin/python3 -I`, so `PYTHONPATH` and user site-packages are ignored
 too); both scripts set `PATH=/usr/bin` before running anything, and the paste
 helper is always the one installed beside the agent. The bare `pinentry`
@@ -248,14 +285,30 @@ agent, and with it the unlocked vault, by dribbling bytes at it.
 `~/.config/keepass-picker/config.json`. It holds a database path and settings,
 never a password.
 
+Most of it can be changed from the picker: `Ctrl+,`, or a right click on the bar
+icon. `↑` `↓` choose a setting, `←` `→` step through its values, `Enter` switches
+it, edits it or (on the database) opens the file picker, `Del` puts back its
+default, `Esc` goes back. A value you changed is drawn brighter than one left at
+its default. The vault does not need to be open.
+
+The picker only asks: the agent checks each value and writes the file, keeping
+every other key as it is. A value out of range is refused and named, not
+clamped, and a file that no longer parses is left alone. `allowed_fields`,
+`pinentry`, `pinentry_icon_theme`, `mask_character` and `search_paths` are not
+offered there on purpose — they change what the agent will read or run — and
+stay a deliberate edit of the file.
+
 | Key | Default | |
 |---|---|---|
 | `database` | `""` | Absolute path to the `.kdbx` |
 | `idle_timeout` | `900` | Seconds of inactivity before the vault re-locks; `0` disables |
 | `search_notes` | `true` | `false` drops hits that matched only in the notes |
-| `allowed_fields` | `["UserName", "Password"]` | The only fields the agent will fetch and type |
+| `allowed_fields` | `["UserName", "Password", "TOTP"]` | The only fields the agent will fetch and type. `TOTP` is read with `show -t` and only a 6–8 digit (or Steam) code is ever pasted. A config saved earlier keeps its old list: add `TOTP` by hand |
+| `custom_attributes` | `true` | Offer the entry's additional attributes |
 | `frecency` | `true` | Remember what you use, to order what you see |
 | `max_results` | `60` | Applied after ranking, never before |
+| `clipboard_clear` | `20` | Seconds a copied field stays on the clipboard. 1 to 120 |
+| `remember_for` | `120` | Seconds during which the picker reopens where you left it. 0 to 3600; `0` always starts afresh |
 | `paste_key` | `"shift+Insert"` | What is pressed to paste; terminals usually want `ctrl+shift+v` |
 | `fill_sequence` | `"{USERNAME}{TAB}{PASSWORD}"` | What `Ctrl+Enter` types. `{USERNAME}` `{PASSWORD}` `{TAB}` `{ENTER}` |
 | `fill_step_delay` | `0.12` | Seconds between steps of a fill. Clamped to 0–2 |
@@ -316,6 +369,9 @@ This plugin stands on other people's work, and it is worth saying which.
   unchanged, and the first three are the spine of this plugin's design. Also
   lifted: `umask 077`, a `0700` state directory, `0600` files, atomic replace,
   JSON-only stdout.
+- **[Strongbox](https://github.com/strongbox-password-safe/Strongbox)** — the
+  shape of the popup: one column of results, and the arrow that turns an entry
+  into a list of actions. The idea, not code.
 - **[voxtype](https://voxtype.io)** (MIT) — push-to-talk voice typing for
   Linux. Its output layer is the most considered text-injection code around,
   and its lessons shaped the paste path: paste rather than type, a
