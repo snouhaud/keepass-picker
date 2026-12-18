@@ -699,9 +699,13 @@ class OverlayKeepsSecretsOut(unittest.TestCase):
         # reveal would need the password to cross into QML, which is the
         # boundary the whole plugin is built around.
         self.assertIn("id: actionsColumn", self.src)
+        # The settings name the search_notes key, which drops note-only hits;
+        # nothing there reads a note. Everywhere else the word is banished.
+        rows = self.src.index("readonly property var settingsRows")
+        rest = self.src[:rows] + self.src[self.src.index("readonly property var currentSetting"):]
         for banished in ("reveal", "Notes", "notes"):
             with self.subTest(token=banished):
-                self.assertNotIn(banished, self.src)
+                self.assertNotIn(banished, rest)
         # Ctrl+R specifically, and not Qt.Key_Return, which starts the same.
         self.assertNotRegex(self.src, r"Qt\.Key_R\b")
         ids = re.findall(r'\{ id: "([a-z-]+)"', self.src)
@@ -942,7 +946,8 @@ class OverlayKeepsSecretsOut(unittest.TestCase):
         self.assertLess(body.index("if (!url) return"), body.index("execDetached"))
 
     def test_enter_delivers_and_the_modifier_picks_the_field(self):
-        keys = self.src[self.src.index("Qt.Key_Return"):]
+        keys = self.src[self.src.index("Keys.onPressed"):]
+        keys = keys[keys.index("Qt.Key_Return"):]
         keys = keys[:keys.index("Qt.Key_Tab")]
         self.assertIn('ControlModifier) root.deliver("fill")', keys)
         self.assertIn('ShiftModifier) root.deliver("insert", "UserName")', keys)
@@ -955,7 +960,8 @@ class OverlayKeepsSecretsOut(unittest.TestCase):
         self.assertNotIn("fillIsSafe", act)
 
     def test_tab_moves_the_selection_rather_than_pasting(self):
-        tab = self.src[self.src.index("Qt.Key_Tab"):]
+        tab = self.src[self.src.index("Keys.onPressed"):]
+        tab = tab[tab.index("Qt.Key_Tab"):]
         tab = tab[:tab.index("Qt.Key_L")]
         self.assertIn("root.move(", tab)
         self.assertNotIn("deliver", tab)
@@ -983,12 +989,16 @@ class OverlayKeepsSecretsOut(unittest.TestCase):
 
     def test_every_glyph_it_draws_was_checked_against_the_font(self):
         # An absent glyph renders as a blank box and nothing warns you. These
-        # nine were each confirmed present in JetBrainsMonoNerdFont-Regular.
+        # were each confirmed present in JetBrainsMonoNerdFont-Regular (the
+        # last nine, for the settings view, with fc-list :charset=...).
         # chr(), not \u escapes: these are five-digit codepoints and \u takes
         # four, so "\uf0306" is the wrong character followed by a "6".
         checked = {chr(cp) for cp in (0xF0306, 0xF059F, 0xF0004,
                                       0xF082E, 0xF0349, 0xF033F,
-                                      0xF030C, 0xF051B, 0xF04F9)}
+                                      0xF030C, 0xF051B, 0xF04F9,
+                                      0xF0128, 0xF014C, 0xF01BC, 0xF0311,
+                                      0xF033E, 0xF0450, 0xF0493, 0xF04BA,
+                                      0xF051F)}
         drawn = {ch for ch in self.src if 0xF0000 <= ord(ch) <= 0xFFFFF}
         self.assertTrue(drawn <= checked,
                         f"unverified glyphs drawn: {[hex(ord(c)) for c in drawn - checked]}")
@@ -996,6 +1006,94 @@ class OverlayKeepsSecretsOut(unittest.TestCase):
     def test_the_captured_window_travels_with_the_request(self):
         self.assertIn("targetAddress", self.src)
         self.assertIn('"fill"', self.src)
+
+
+class SettingsAreValidatedByTheAgent(unittest.TestCase):
+    """The settings view can only ask; the agent decides what is stored."""
+
+    def test_only_the_listed_keys_can_be_changed(self):
+        # The database has its own picker; the rest widen what the agent will
+        # read or run, and stay a deliberate edit of the file.
+        for key in ("database", "allowed_fields", "pinentry", "pinentry_icon_theme",
+                    "search_paths", "mask_character", "nonsense"):
+            with self.subTest(key=key):
+                with self.assertRaises(ka.SettingError):
+                    ka.parse_setting(key, "x")
+        self.assertNotIn("allowed_fields", ka.SETTINGS)
+
+    def test_every_listed_key_has_a_default(self):
+        for key in ka.SETTINGS:
+            self.assertIn(key, ka.DEFAULTS)
+
+    def test_numbers_out_of_range_are_refused_not_clamped(self):
+        self.assertEqual(ka.parse_setting("clipboard_clear", "30"), 30)
+        self.assertIsInstance(ka.parse_setting("clipboard_clear", "30"), int)
+        for bad in ("0", "121", "nan", "inf", "-1", "2.5", "", "twenty"):
+            with self.subTest(value=bad):
+                with self.assertRaises(ka.SettingError):
+                    ka.parse_setting("clipboard_clear", bad)
+        self.assertEqual(ka.parse_setting("pre_type_delay", "0.25"), 0.25)
+        with self.assertRaises(ka.SettingError):
+            ka.parse_setting("pre_type_delay", "2.01")
+
+    def test_switches_take_only_on_and_off(self):
+        self.assertIs(ka.parse_setting("frecency", "false"), False)
+        self.assertIs(ka.parse_setting("search_notes", "true"), True)
+        with self.assertRaises(ka.SettingError):
+            ka.parse_setting("frecency", "maybe")
+
+    def test_the_paste_key_is_a_key_and_its_modifiers(self):
+        for good in ("shift+Insert", "ctrl+v", "ctrl+shift+v", "F5"):
+            self.assertEqual(ka.parse_setting("paste_key", good), good)
+        for bad in ("", "ctrl+", "hyper+v", "ctrl+$(id)", "ctrl+v;id", "a b",
+                    "ctrl+" * 20 + "v"):
+            with self.subTest(value=bad):
+                with self.assertRaises(ka.SettingError):
+                    ka.parse_setting("paste_key", bad)
+
+    def test_a_fill_sequence_must_parse(self):
+        good = "{USERNAME}{TAB}{PASSWORD}{ENTER}"
+        self.assertEqual(ka.parse_setting("fill_sequence", good), good)
+        for bad in ("", "{USERNAME}x", "{NOTES}", "{PASSWORD"):
+            with self.subTest(value=bad):
+                with self.assertRaises(ka.SettingError):
+                    ka.parse_setting("fill_sequence", bad)
+
+
+class TheSettingsViewOnlyAsks(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(REPO, "Overlay.qml")) as fh:
+            cls.src = fh.read()
+        start = cls.src.index("// -- settings")
+        cls.view = cls.src[start:cls.src.index("function open(payloadJson)")]
+
+    def test_changes_go_through_the_agent(self):
+        self.assertIn('[root.ctlPath, "set", key, String(value)]', self.view)
+        self.assertIn('[root.ctlPath, "settings"]', self.src)
+        # QML never writes the file itself.
+        for token in ("config.json", "FileView", "setText", "writeAdapter"):
+            with self.subTest(token=token):
+                self.assertNotIn(token, self.view)
+
+    def test_it_offers_no_key_the_agent_would_refuse(self):
+        keys = set(re.findall(r'\{ key: "([a-z_]+)"', self.view))
+        self.assertEqual(keys - {"database"}, set(ka.SETTINGS))
+
+    def test_it_never_fetches_a_field(self):
+        for token in ('"insert"', '"copy"', '"fill"', '"details"', "deliver("):
+            with self.subTest(token=token):
+                self.assertNotIn(token, self.view)
+
+    def test_a_locked_vault_is_not_unlocked_to_show_the_settings(self):
+        status = self.src[self.src.index("function applyStatus("):]
+        status = status[:status.index("function applyTarget(")]
+        self.assertIn('root.view !== "settings"', status)
+
+    def test_the_bar_icon_s_right_click_opens_them(self):
+        with open(os.path.join(REPO, "BarWidget.qml")) as fh:
+            bar = fh.read()
+        self.assertIn("Qt.RightButton ? '{\"view\":\"settings\"}'", bar)
 
 
 if __name__ == "__main__":

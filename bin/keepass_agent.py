@@ -128,6 +128,116 @@ def validate_config(cfg):
     return cfg
 
 
+# What the picker's settings view may change, and nothing else. The database
+# has its own command (`configure`, through Omarchy's file picker), and the
+# keys that widen what the agent will read or run -- allowed_fields, pinentry,
+# search_paths -- stay in the file, where changing them is a deliberate act.
+#
+# A value out of range is REFUSED here, not clamped as load_config does: a
+# person who asked for 500 seconds should be told, not handed the default.
+PASTE_MODIFIERS = {"shift", "ctrl", "alt", "altgr", "logo", "win", "capslock"}
+PASTE_KEY_RE = re.compile(r"[A-Za-z0-9_]{1,24}")
+
+SETTINGS = {
+    "idle_timeout":      {"kind": "int",   "min": 0,   "max": 86400 * 7},
+    "clipboard_clear":   {"kind": "int",   "min": 1,   "max": 120},
+    "remember_for":      {"kind": "int",   "min": 0,   "max": 3600},
+    "max_results":       {"kind": "int",   "min": 1,   "max": 1000},
+    "pre_type_delay":    {"kind": "float", "min": 0.0, "max": MAX_DELAY},
+    "fill_step_delay":   {"kind": "float", "min": 0.0, "max": MAX_DELAY},
+    "frecency":          {"kind": "bool"},
+    "custom_attributes": {"kind": "bool"},
+    "search_notes":      {"kind": "bool"},
+    "paste_key":         {"kind": "paste_key"},
+    "fill_sequence":     {"kind": "sequence"},
+}
+
+
+class SettingError(ValueError):
+    """A value the settings view may not store."""
+
+
+def check_paste_key(text):
+    parts = text.split("+")
+    if len(text) > 64 or not PASTE_KEY_RE.fullmatch(parts[-1]):
+        raise SettingError(f"not a key: {text!r}")
+    for mod in parts[:-1]:
+        if mod.lower() not in PASTE_MODIFIERS:
+            raise SettingError(f"not a modifier: {mod!r}")
+    return text
+
+
+def parse_setting(key, raw):
+    """The value `raw` (a string, as ctl sends it, or JSON) means for `key`."""
+    spec = SETTINGS.get(key)
+    if spec is None:
+        raise SettingError(f"{key} cannot be changed from the picker")
+    kind = spec["kind"]
+    if kind == "bool":
+        if isinstance(raw, bool):
+            return raw
+        if str(raw).lower() in ("true", "1", "yes", "on"):
+            return True
+        if str(raw).lower() in ("false", "0", "no", "off"):
+            return False
+        raise SettingError(f"{key} is on or off, not {raw!r}")
+    if kind in ("int", "float"):
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            raise SettingError(f"{key} must be a number") from None
+        if value != value or not spec["min"] <= value <= spec["max"]:
+            raise SettingError(f"{key} must be between {spec['min']:g} and {spec['max']:g}")
+        if kind == "int":
+            if value != int(value):
+                raise SettingError(f"{key} must be a whole number")
+            return int(value)
+        return round(value, 3)
+    text = str(raw)
+    if kind == "paste_key":
+        return check_paste_key(text)
+    try:
+        parse_sequence(text)
+    except LockedError as exc:
+        raise SettingError(str(exc)) from None
+    return text
+
+
+def settings_view(cfg):
+    """What the settings view shows: values, defaults and bounds. No secret is
+    or could be among them -- the database is a path."""
+    return {
+        "ok": True,
+        "database": cfg.get("database", ""),
+        "values": {k: cfg.get(k, DEFAULTS[k]) for k in SETTINGS},
+        "defaults": {k: DEFAULTS[k] for k in SETTINGS},
+        "bounds": {k: [s["min"], s["max"]] for k, s in SETTINGS.items() if "min" in s},
+    }
+
+
+def store_setting(key, value):
+    """Write one key into config.json, keeping every other key as it is.
+
+    The FILE is read, not the validated config: a value load_config replaced
+    with its default must not be written back as if it had been chosen. A file
+    that does not parse is left alone -- overwriting it would throw away
+    whatever its owner was in the middle of writing.
+    """
+    path = config_path()
+    try:
+        with open(path) as fh:
+            current = json.load(fh)
+    except FileNotFoundError:
+        current = {}
+    except (OSError, ValueError):
+        raise SettingError("config.json is not valid JSON; fix it by hand first") from None
+    if not isinstance(current, dict):
+        raise SettingError("config.json is not a JSON object; fix it by hand first")
+    current[key] = value
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    write_private_text(path, json.dumps(current, indent=2, ensure_ascii=False) + "\n")
+
+
 def runtime_dir():
     base = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     path = os.path.join(base, APP)
@@ -1185,6 +1295,23 @@ class Agent:
             self.config_stamp = None      # force it, even if mtime is unchanged
             self.refresh_config()
             return {"ok": True, "state": self.state()}
+
+        # The settings view. Neither needs the vault open: they are about the
+        # picker, not about what the vault holds.
+        if cmd == "settings":
+            return settings_view(self.cfg)
+
+        if cmd == "set":
+            key = str(request.get("key", ""))
+            try:
+                value = parse_setting(key, request.get("value"))
+                store_setting(key, value)
+            except (SettingError, OSError) as exc:
+                return {"ok": False, "error": str(exc)}
+            self.config_stamp = None
+            self.refresh_config()
+            log(f"setting changed: {key}")
+            return settings_view(self.cfg)
 
         if cmd == "unlock":
             if self.vault.unlocked:

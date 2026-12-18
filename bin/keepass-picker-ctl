@@ -16,6 +16,8 @@
 #   keepass-picker-ctl target
 #   keepass-picker-ctl lock
 #   keepass-picker-ctl configure          # pick the database
+#   keepass-picker-ctl settings           # what the settings view shows
+#   keepass-picker-ctl set <key> <value>  # change one of them
 #   keepass-picker-ctl preflight
 
 set -uo pipefail
@@ -206,6 +208,12 @@ case "$cmd" in
   lock)      send '{"cmd":"lock"}' ;;
   reload)    send '{"cmd":"reload"}' ;;
   target)    send '{"cmd":"target"}' ;;
+  settings)  send '{"cmd":"settings"}' ;;
+  set)
+    # The agent validates and writes; this only carries the request.
+    [[ $# -eq 2 ]] || die "usage: keepass-picker-ctl set <key> <value>"
+    send "$(json_request cmd set key "$1" value "$2")"
+    ;;
   search)
     # search <term> [window-json]. The window is context for ranking, not a
     # filter -- a filter that guesses wrong hides the entry you want.

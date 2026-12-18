@@ -105,9 +105,10 @@ BarWidget {
   // SUPER+SHIFT+K land on the same single overlay instance.
   readonly property var hostShell: root.bar && root.bar.shell ? root.bar.shell : null
 
-  function togglePicker() {
+  // A right click opens the same overlay on its settings.
+  function togglePicker(payload) {
     if (root.hostShell && typeof root.hostShell.toggle === "function")
-      root.hostShell.toggle(root.moduleName, "{}")
+      root.hostShell.toggle(root.moduleName, payload || "{}")
   }
 
   FileView {
@@ -134,6 +135,8 @@ BarWidget {
     active: root.unlocked
     dimmed: !root.configured
     tooltipText: root.tooltip
-    onPressed: function (b) { root.togglePicker() }
+    onPressed: function (b) {
+      root.togglePicker(b === Qt.RightButton ? '{"view":"settings"}' : "{}")
+    }
   }
 }

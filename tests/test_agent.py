@@ -380,6 +380,64 @@ class NoticesANewDatabase(AgentTestCase):
             json.dump(saved, fh)
 
 
+class Settings(AgentTestCase):
+    """The settings view's two commands, over the real socket."""
+
+    def cfg_path(self):
+        return os.path.join(self.root, "config", "keepass-picker", "config.json")
+
+    def saved(self):
+        with open(self.cfg_path()) as fh:
+            return json.load(fh)
+
+    def tearDown(self):
+        write_config(self.root, idle_timeout=self.idle_timeout)
+        self.ctl("reload")
+
+    def test_they_answer_while_the_vault_is_locked(self):
+        self.ctl("lock")
+        reply = self.ctl("settings")
+        self.assertTrue(reply.get("ok"), reply)
+        self.assertEqual(reply["values"]["clipboard_clear"], 20)
+        self.assertEqual(reply["database"], os.path.join(self.root, "probe.kdbx"))
+        self.assertEqual(self.ctl("status")["state"], "locked")
+
+    def test_a_change_is_written_and_every_other_key_kept(self):
+        before = self.saved()
+        reply = self.ctl("set", "remember_for", "300")
+        self.assertTrue(reply.get("ok"), reply)
+        self.assertEqual(reply["values"]["remember_for"], 300)
+        after = self.saved()
+        self.assertEqual(after.pop("remember_for"), 300)
+        self.assertEqual(after, before)
+        self.assertEqual(self.ctl("status")["remember_for"], 300)
+        mode = stat.S_IMODE(os.stat(self.cfg_path()).st_mode)
+        self.assertEqual(mode, 0o600)
+
+    def test_a_refused_value_leaves_the_file_alone(self):
+        before = self.saved()
+        for key, value in (("clipboard_clear", "0"), ("allowed_fields", "Notes"),
+                           ("database", "/etc/passwd"), ("pinentry", "sh"),
+                           ("paste_key", "ctrl+$(id)")):
+            with self.subTest(key=key):
+                reply = self.ctl("set", key, value)
+                self.assertFalse(reply.get("ok"), reply)
+                self.assertTrue(reply.get("error"))
+        self.assertEqual(self.saved(), before)
+
+    def test_a_broken_config_is_not_overwritten(self):
+        with open(self.cfg_path(), "w") as fh:
+            fh.write("{ half written")
+        reply = self.ctl("set", "frecency", "false")
+        self.assertFalse(reply.get("ok"), reply)
+        with open(self.cfg_path()) as fh:
+            self.assertEqual(fh.read(), "{ half written")
+
+    def test_a_switch_is_stored_as_a_boolean(self):
+        self.assertTrue(self.ctl("set", "search_notes", "false").get("ok"))
+        self.assertIs(self.saved()["search_notes"], False)
+
+
 class NothingWaitsForever(AgentTestCase):
     """A hanging helper must never be able to wedge omarchy-shell.
 

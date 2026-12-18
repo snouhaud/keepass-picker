@@ -211,6 +211,7 @@ Item {
   readonly property int visibleRows: 8
   readonly property int listHeight: root.view === "actions"
     ? actionsColumn.implicitHeight
+    : root.view === "settings" ? settingsColumn.implicitHeight
     : Math.max(
     root.rowHeight * 3,
     Math.min(resultModel.count, root.visibleRows) * root.rowHeight)
@@ -218,6 +219,234 @@ Item {
     Style.space(640),
     panel.height - Style.gapsOut * 2,
     Math.max(Style.space(150), root.chromeHeight + root.listHeight))
+
+  // -- settings -------------------------------------------------------------
+  //
+  // The third view, reached with Ctrl+, or a right click on the bar icon. It
+  // shows and changes the config file through the agent, which validates and
+  // writes: QML never touches the file, and the agent refuses every key that
+  // is not in its list (the database has its own picker; the fields the agent
+  // may read, pinentry and the search roots are not here on purpose).
+  //
+  // Nothing in it is a secret. It needs no open vault.
+  property var settingsValues: ({})
+  property var settingsDefaults: ({})
+  property string settingsDatabase: ""
+  property bool settingsLoaded: false
+  property int settingsIndex: 0
+  // Editing a text setting. The typed text lives here until Enter sends it.
+  property bool settingsEditing: false
+  property string settingsEditText: ""
+  // A change waits a moment before it is written, so holding → through a
+  // list of presets writes once, at the end, rather than at every step.
+  property string pendingKey: ""
+  property var pendingValue: null
+
+  function duration(seconds, zero) {
+    var s = Number(seconds)
+    if (s === 0 && zero) return zero
+    if (s % 86400 === 0) return (s / 86400) + (s === 86400 ? " day" : " days")
+    if (s % 3600 === 0) return (s / 3600) + " h"
+    if (s >= 60 && s % 60 === 0) return (s / 60) + " min"
+    return s + " s"
+  }
+
+  function seconds(value) {
+    return Number(value).toFixed(2).replace(/0$/, "") + " s"
+  }
+
+  // In the order they are drawn. `presets` are what ← and → step through; a
+  // value set by hand to something between them still steps to its neighbours.
+  readonly property var settingsRows: {
+    var v = root.settingsValues
+    var db = root.settingsDatabase
+    return [
+      { key: "database", section: "VAULT", glyph: "󰆼", label: "Database", kind: "database",
+        display: db ? db.split("/").pop() : "none selected" },
+      { key: "idle_timeout", section: "", glyph: "󰌾", label: "Lock after inactivity", kind: "number",
+        presets: [0, 60, 300, 600, 900, 1800, 3600, 7200, 14400, 28800, 86400],
+        display: root.duration(v.idle_timeout, "never") },
+      { key: "clipboard_clear", section: "CLIPBOARD", glyph: "󰅌", label: "Clear a copied field after", kind: "number",
+        presets: [5, 10, 15, 20, 30, 45, 60, 90, 120],
+        display: root.duration(v.clipboard_clear) },
+      { key: "remember_for", section: "PICKER", glyph: "󰑐", label: "Reopen where you left off for", kind: "number",
+        presets: [0, 30, 60, 120, 300, 600, 1800, 3600],
+        display: root.duration(v.remember_for, "never") },
+      { key: "frecency", section: "", glyph: "󰄨", label: "Most used first", kind: "bool",
+        display: v.frecency ? "on" : "off" },
+      { key: "max_results", section: "", glyph: "󰒺", label: "Results kept", kind: "number",
+        presets: [20, 40, 60, 100, 200, 500, 1000],
+        display: String(v.max_results) },
+      { key: "custom_attributes", section: "", glyph: "󰓹", label: "Offer additional attributes", kind: "bool",
+        display: v.custom_attributes ? "on" : "off" },
+      { key: "search_notes", section: "", glyph: "󰠮", label: "Keep matches found only in notes", kind: "bool",
+        display: v.search_notes ? "on" : "off" },
+      { key: "paste_key", section: "TYPING", glyph: "󰌌", label: "Paste key", kind: "text",
+        presets: ["shift+Insert", "ctrl+v", "ctrl+shift+v"],
+        display: String(v.paste_key || "") },
+      { key: "fill_sequence", section: "", glyph: "󰌑", label: "Ctrl+Enter types", kind: "text",
+        presets: ["{USERNAME}{TAB}{PASSWORD}", "{USERNAME}{TAB}{PASSWORD}{ENTER}",
+                  "{USERNAME}{ENTER}{PASSWORD}{ENTER}"],
+        display: String(v.fill_sequence || "") },
+      { key: "pre_type_delay", section: "", glyph: "󰔟", label: "Wait before typing", kind: "delay",
+        display: root.seconds(v.pre_type_delay) },
+      { key: "fill_step_delay", section: "", glyph: "󰔟", label: "Wait between fill steps", kind: "delay",
+        display: root.seconds(v.fill_step_delay) }
+    ]
+  }
+
+  readonly property var currentSetting:
+    root.view === "settings" ? (root.settingsRows[root.settingsIndex] || null) : null
+
+  function isDefault(key) {
+    if (key === "database" || !root.settingsLoaded) return true
+    return String(root.settingsValues[key]) === String(root.settingsDefaults[key])
+  }
+
+  function showSettings() {
+    root.flushSetting()
+    root.settingsEditing = false
+    root.view = "settings"
+    root.notice = ""
+    settingsProc.running = false
+    settingsProc.running = true
+  }
+
+  function leaveSettings() {
+    root.flushSetting()
+    root.settingsEditing = false
+    root.notice = ""
+    root.view = "results"
+  }
+
+  function applySettings(raw) {
+    var reply = {}
+    try { reply = JSON.parse(raw) } catch (e) { reply = {} }
+    if (!reply.ok) {
+      root.notice = reply.error ? String(reply.error) : "Could not read the settings"
+      // Whatever was shown may no longer be true: ask again.
+      if (root.settingsLoaded) settingsProc.running = true
+      return
+    }
+    // A change still waiting to be written stays on screen as it is.
+    var values = reply.values || {}
+    if (root.pendingKey) values[root.pendingKey] = root.pendingValue
+    root.settingsValues = values
+    root.settingsDefaults = reply.defaults || {}
+    root.settingsDatabase = String(reply.database || "")
+    root.settingsLoaded = true
+    if (values.remember_for !== undefined) root.rememberFor = Number(values.remember_for)
+  }
+
+  function moveSetting(delta) {
+    root.flushSetting()
+    var n = root.settingsRows.length
+    root.settingsIndex = (root.settingsIndex + delta + n) % n
+  }
+
+  // Shown at once, written a moment later.
+  function changeSetting(key, value) {
+    if (root.pendingKey && root.pendingKey !== key) root.flushSetting()
+    var next = {}
+    for (var k in root.settingsValues) next[k] = root.settingsValues[k]
+    next[key] = value
+    root.settingsValues = next
+    root.pendingKey = key
+    root.pendingValue = value
+    root.notice = ""
+    setDebounce.restart()
+  }
+
+  function flushSetting() {
+    setDebounce.stop()
+    if (!root.pendingKey) return
+    var key = root.pendingKey, value = root.pendingValue
+    root.pendingKey = ""
+    root.pendingValue = null
+    // A Process cannot be queued: each write is one detached call, and the
+    // reply that matters is the settings read that follows it.
+    setProc.running = false
+    setProc.command = [root.ctlPath, "set", key, String(value)]
+    setProc.running = true
+  }
+
+  function stepPreset(list, current, dir) {
+    if (dir > 0) {
+      for (var i = 0; i < list.length; i++) if (list[i] > current) return list[i]
+    } else {
+      for (var j = list.length - 1; j >= 0; j--) if (list[j] < current) return list[j]
+    }
+    return current
+  }
+
+  // ← and →.
+  function adjustSetting(dir) {
+    var row = root.currentSetting
+    if (!row || !root.settingsLoaded) return
+    var value = root.settingsValues[row.key]
+    if (row.kind === "bool") root.changeSetting(row.key, !value)
+    else if (row.kind === "number") {
+      var next = root.stepPreset(row.presets, Number(value), dir)
+      if (next !== Number(value)) root.changeSetting(row.key, next)
+    } else if (row.kind === "delay") {
+      var d = Math.round((Number(value) + dir * 0.05) * 100) / 100
+      d = Math.max(0, Math.min(2, d))
+      if (d !== Number(value)) root.changeSetting(row.key, d)
+    } else if (row.kind === "text") {
+      var at = row.presets.indexOf(String(value))
+      var n = row.presets.length
+      var to = at < 0 ? (dir > 0 ? 0 : n - 1) : (at + dir + n) % n
+      root.changeSetting(row.key, row.presets[to])
+    }
+  }
+
+  // Enter.
+  function activateSetting() {
+    var row = root.currentSetting
+    if (!row) return
+    if (row.kind === "database") root.configure()
+    else if (!root.settingsLoaded) return
+    else if (row.kind === "bool") root.adjustSetting(1)
+    else if (row.kind === "text") {
+      root.settingsEditText = String(root.settingsValues[row.key] || "")
+      root.settingsEditing = true
+    }
+  }
+
+  function commitEdit() {
+    var row = root.currentSetting
+    root.settingsEditing = false
+    if (!row || root.settingsEditText === String(root.settingsValues[row.key])) return
+    root.changeSetting(row.key, root.settingsEditText)
+    root.flushSetting()
+  }
+
+  function resetSetting() {
+    var row = root.currentSetting
+    if (!row || row.key === "database" || root.isDefault(row.key)) return
+    root.changeSetting(row.key, root.settingsDefaults[row.key])
+  }
+
+  function settingsKey(event) {
+    var k = event.key
+    if (root.settingsEditing) {
+      if (k === Qt.Key_Escape) root.settingsEditing = false
+      else if (k === Qt.Key_Return || k === Qt.Key_Enter) root.commitEdit()
+      else if (k === Qt.Key_Backspace) root.settingsEditText = root.settingsEditText.slice(0, -1)
+      else if (event.text && event.text.length === 1 && root.settingsEditText.length < 64
+               && event.text.charCodeAt(0) >= 32 && event.text.charCodeAt(0) !== 127)
+        root.settingsEditText += event.text
+      return
+    }
+    if (k === Qt.Key_Escape || k === Qt.Key_Left && root.currentSetting
+        && root.currentSetting.kind === "database") root.leaveSettings()
+    else if (k === Qt.Key_Down || k === Qt.Key_Tab) root.moveSetting(1)
+    else if (k === Qt.Key_Up || k === Qt.Key_Backtab) root.moveSetting(-1)
+    else if (k === Qt.Key_Right) root.adjustSetting(1)
+    else if (k === Qt.Key_Left) root.adjustSetting(-1)
+    else if (k === Qt.Key_Return || k === Qt.Key_Enter || k === Qt.Key_Space) root.activateSetting()
+    else if (k === Qt.Key_Delete) root.resetSetting()
+  }
 
   function open(payloadJson) {
     // FIRST, before the layer surface exists. A layer-shell surface does not
@@ -241,6 +470,17 @@ Item {
     root.totalMatches = 0
     root.shownMatches = 0
     resultModel.clear()
+    root.settingsEditing = false
+    var payload = {}
+    try { payload = JSON.parse(payloadJson || "{}") } catch (e) { payload = {} }
+    // The bar icon's right click. What was being restored is dropped: the
+    // settings are what was asked for.
+    if (payload && payload.view === "settings") {
+      root.restoring = null
+      root.filterText = ""
+      root.querySelected = false
+      root.showSettings()
+    }
     root.refresh()
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
@@ -299,6 +539,8 @@ Item {
   }
 
   function dismiss() {
+    root.flushSetting()
+    root.settingsEditing = false
     root.remember()
     root.opened = false
     resultModel.clear()
@@ -337,7 +579,8 @@ Item {
     // An unlocked vault with nothing typed should show your most-used, not a
     // blank list — that is what makes the common case need no typing at all.
     if (root.state === "unlocked") root.runSearch()
-    else if (root.state === "locked" && root.opened && !root.busy && !root.unlockOffered) {
+    else if (root.state === "locked" && root.opened && !root.busy && !root.unlockOffered
+             && root.view !== "settings") {
       root.unlockOffered = true
       root.unlock()
     }
@@ -723,7 +966,22 @@ Item {
   // The few keys that matter in this view. The rest are in the actions, each
   // beside what it does.
   readonly property var footerHints: {
-    if (!root.ready) return []
+    if (root.view === "settings") {
+      var row = root.currentSetting
+      if (root.settingsEditing)
+        return [{ name: "Enter", what: "save" }, { name: "Esc", what: "cancel" }]
+      var hints = []
+      if (row && row.kind === "database") hints.push({ name: "Enter", what: "choose" })
+      else if (row && row.kind === "bool") hints.push({ name: "Enter", what: "switch" })
+      else if (row && row.kind === "text") hints.push({ name: "←→", what: "presets" },
+                                                      { name: "Enter", what: "edit" })
+      else hints.push({ name: "←→", what: "change" })
+      if (row && !root.isDefault(row.key)) hints.push({ name: "Del", what: "default" })
+      hints.push({ name: "Esc", what: "back" })
+      return hints
+    }
+    if (!root.ready) return root.busy || root.state === "unknown" ? []
+                          : [{ name: "Ctrl+,", what: "settings" }]
     if (root.currentAction && root.currentAction.field)
       return [{ name: "Enter",  what: "type it" },
               { name: "Ctrl+C", what: "copy it" },
@@ -736,7 +994,8 @@ Item {
     return [{ name: "Enter",      what: "password" },
             { name: "Ctrl+Enter", what: "both" },
             { name: "→",          what: "all actions" },
-            { name: "Ctrl+L",     what: "lock" }]
+            { name: "Ctrl+L",     what: "lock" },
+            { name: "Ctrl+,",     what: "settings" }]
   }
 
   // Never drawn. They exist so rowHeight is the height of a real title over a
@@ -794,6 +1053,27 @@ Item {
     clearEnvironment: true
     environment: root.ctlEnvironment
     stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.applyDetails(text) }
+  }
+
+  Process {
+    id: settingsProc
+    command: [root.ctlPath, "settings"]
+    clearEnvironment: true
+    environment: root.ctlEnvironment
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.applySettings(text) }
+  }
+
+  Process {
+    id: setProc
+    clearEnvironment: true
+    environment: root.ctlEnvironment
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.applySettings(text) }
+  }
+
+  Timer {
+    id: setDebounce
+    interval: 400
+    onTriggered: root.flushSetting()
   }
 
   Process {
@@ -862,6 +1142,18 @@ Item {
 
         Keys.priority: Keys.BeforeItem
         Keys.onPressed: function(event) {
+          if (event.key === Qt.Key_Comma && (event.modifiers & Qt.ControlModifier)
+              && !root.busy) {
+            if (root.view === "settings") root.leaveSettings()
+            else root.showSettings()
+            event.accepted = true
+            return
+          }
+          if (root.view === "settings") {
+            root.settingsKey(event)
+            event.accepted = true
+            return
+          }
           if (event.key === Qt.Key_Escape) {
             if (root.view === "actions") root.view = "results"
             else if (root.filterText) root.setFilter("")
@@ -961,7 +1253,7 @@ Item {
               anchors.verticalCenter: parent.verticalCenter
               width: root.glyphColumn
               horizontalAlignment: Text.AlignHCenter
-              text: "󰍉"
+              text: root.view === "settings" ? "󰒓" : "󰍉"
               color: root.foreground
               opacity: 0.45
               font.family: root.fontFamily
@@ -969,7 +1261,7 @@ Item {
             }
 
             Rectangle {
-              visible: root.querySelected
+              visible: root.querySelected && root.view !== "settings"
               anchors.left: queryText.left
               anchors.verticalCenter: queryText.verticalCenter
               width: Math.min(queryText.contentWidth, queryText.width)
@@ -986,9 +1278,10 @@ Item {
               anchors.right: countLabel.left
               anchors.rightMargin: Style.spacing.md
               anchors.verticalCenter: parent.verticalCenter
-              text: root.filterText || (root.ready ? "Search the vault…" : "KeePass")
+              text: root.view === "settings" ? "Settings"
+                  : root.filterText || (root.ready ? "Search the vault…" : "KeePass")
               color: root.foreground
-              opacity: root.filterText ? 1 : 0.58
+              opacity: root.filterText || root.view === "settings" ? 1 : 0.58
               font.family: root.fontFamily
               font.pixelSize: Style.font.heading
               // One line, always. A long placeholder in a narrow card would
@@ -1003,7 +1296,7 @@ Item {
               textFormat: Text.PlainText
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
-              visible: root.ready
+              visible: root.ready && root.view !== "settings"
               text: root.shortAge(root.unlockedFor)
               color: root.dim
               font.family: root.fontFamily
@@ -1018,7 +1311,7 @@ Item {
             id: headerRule
             width: parent.width
             height: Style.spacing.sm
-            visible: root.ready
+            visible: root.ready || root.view === "settings"
 
             PanelSeparator {
               width: parent.width
@@ -1071,7 +1364,8 @@ Item {
           Text {
             id: statusLine
             width: parent.width
-            visible: !root.ready || root.notice.length > 0
+            visible: root.view === "settings" ? root.notice.length > 0
+                                              : !root.ready || root.notice.length > 0
             wrapMode: Text.WordWrap
             textFormat: Text.PlainText
             color: root.foreground
@@ -1098,7 +1392,7 @@ Item {
             anchors.topMargin: root.contentSpacing
             anchors.bottom: bottomBlock.top
             anchors.bottomMargin: root.contentSpacing
-            visible: root.ready
+            visible: root.ready || root.view === "settings"
 
             ListView {
               id: resultList
@@ -1418,6 +1712,135 @@ Item {
                       anchors.fill: parent
                       enabled: modelData.on
                       onClicked: root.run(modelData)
+                    }
+                  }
+                }
+              }
+            }
+
+            }
+
+            // The settings: one row each, drawn like the actions, with the
+            // value where an action has its key.
+            Flickable {
+              id: settingsView
+              anchors.fill: parent
+              visible: root.view === "settings"
+              contentHeight: settingsColumn.implicitHeight
+              clip: true
+              boundsBehavior: Flickable.StopAtBounds
+
+              function follow() {
+                var item = settingsRepeater.itemAt(root.settingsIndex)
+                if (!item) return
+                var top = root.settingsIndex === 0 ? 0 : item.y
+                if (top < contentY) contentY = top
+                else if (item.y + item.height > contentY + height)
+                  contentY = item.y + item.height - height
+              }
+
+              Connections {
+                target: root
+                function onSettingsIndexChanged() { settingsView.follow() }
+              }
+
+            Column {
+              id: settingsColumn
+              width: settingsView.width
+              spacing: 0
+
+              Repeater {
+                id: settingsRepeater
+                model: root.settingsRows
+
+                Column {
+                  id: settingItem
+                  width: settingsColumn.width
+                  readonly property bool current: index === root.settingsIndex
+                  readonly property bool editing: current && root.settingsEditing
+                  readonly property bool changed: !root.isDefault(modelData.key)
+
+                  Text {
+                    textFormat: Text.PlainText
+                    x: root.markerInset
+                    width: parent.width - x
+                    visible: modelData.section !== ""
+                    topPadding: index === 0 ? 0 : Style.spacing.xl
+                    bottomPadding: Style.spacing.xs
+                    text: modelData.section
+                    color: root.dim
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.letterSpacing: Style.font.caption * 0.1
+                    elide: Text.ElideRight
+                  }
+
+                  Rectangle {
+                    width: parent.width
+                    height: settingLabel.implicitHeight + Style.spacing.sm * 2
+                    color: settingItem.current ? root.selectedBackground : "transparent"
+
+                    Rectangle {
+                      width: root.barWidth
+                      height: parent.height
+                      color: Commons.Color.accent
+                      visible: settingItem.current
+                    }
+
+                    Text {
+                      id: settingGlyph
+                      anchors.left: parent.left
+                      anchors.leftMargin: root.markerInset
+                      anchors.verticalCenter: parent.verticalCenter
+                      width: root.glyphColumn
+                      horizontalAlignment: Text.AlignHCenter
+                      text: modelData.glyph
+                      color: settingItem.current ? Commons.Color.accent : root.dim
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.body
+                    }
+
+                    Text {
+                      id: settingLabel
+                      textFormat: Text.PlainText
+                      anchors.left: settingGlyph.right
+                      anchors.leftMargin: root.glyphGap
+                      anchors.right: settingValue.left
+                      anchors.rightMargin: Style.spacing.md
+                      anchors.verticalCenter: parent.verticalCenter
+                      text: modelData.label
+                      color: root.foreground
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.body
+                      elide: Text.ElideRight
+                    }
+
+                    // The value. A value left at its default recedes; one you
+                    // chose is drawn in full ink, so the changed ones stand out.
+                    Text {
+                      id: settingValue
+                      textFormat: Text.PlainText
+                      anchors.right: parent.right
+                      anchors.rightMargin: Style.spacing.sm
+                      anchors.verticalCenter: parent.verticalCenter
+                      width: Math.min(implicitWidth, parent.width * 0.5)
+                      horizontalAlignment: Text.AlignRight
+                      text: settingItem.editing ? root.settingsEditText + "▏"
+                          : root.settingsLoaded || modelData.kind === "database" ? modelData.display : "…"
+                      color: settingItem.editing ? Commons.Color.accent
+                           : settingItem.changed ? root.foreground : root.dim
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                      elide: settingItem.editing ? Text.ElideLeft : Text.ElideMiddle
+                    }
+
+                    MouseArea {
+                      anchors.fill: parent
+                      onClicked: {
+                        if (root.settingsEditing) return
+                        root.settingsIndex = index
+                        root.activateSetting()
+                      }
                     }
                   }
                 }

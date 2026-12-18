@@ -122,7 +122,8 @@ query shows the entries you use most, and every keystroke narrows the list.
 | `Ctrl+P` | Open the URL and copy the password |
 | `↑` `↓` / `Tab` `Shift+Tab` | Move through the results or the actions |
 | `Ctrl+L` | Lock the vault, and clear a copied field |
-| `Esc` | Back from the actions; clear the query; dismiss |
+| `Ctrl+,` | Open the settings, and back |
+| `Esc` | Back from the actions or the settings; clear the query; dismiss |
 
 **Enter delivers; the modifier picks the field.** That rule holds in every
 window — the picker never guesses from where you are. `Ctrl+Enter` sends a real
@@ -146,7 +147,7 @@ A copied field clears itself after 20 seconds (`clipboard_clear`), or as soon
 as the vault locks. Copying anything else in the meantime is left alone.
 
 The bar glyph is a padlock: closed while locked, open while unlocked. Click it
-to open the picker.
+to open the picker; right-click it to open the settings.
 
 ## Security
 
@@ -283,6 +284,19 @@ agent, and with it the unlocked vault, by dribbling bytes at it.
 
 `~/.config/keepass-picker/config.json`. It holds a database path and settings,
 never a password.
+
+Most of it can be changed from the picker: `Ctrl+,`, or a right click on the bar
+icon. `↑` `↓` choose a setting, `←` `→` step through its values, `Enter` switches
+it, edits it or (on the database) opens the file picker, `Del` puts back its
+default, `Esc` goes back. A value you changed is drawn brighter than one left at
+its default. The vault does not need to be open.
+
+The picker only asks: the agent checks each value and writes the file, keeping
+every other key as it is. A value out of range is refused and named, not
+clamped, and a file that no longer parses is left alone. `allowed_fields`,
+`pinentry`, `pinentry_icon_theme`, `mask_character` and `search_paths` are not
+offered there on purpose — they change what the agent will read or run — and
+stay a deliberate edit of the file.
 
 | Key | Default | |
 |---|---|---|
